@@ -82,6 +82,7 @@ On HPC, `hpc/kfp-ablations/hmm-annotate/run.sh` runs 1 in 1,000 proteins with th
 | `--kfpfam_band`, `_diagonals` | 15, `any` | A band around every diagonal at the bar, until one reaches the gapped bar |
 | `--kfpfam_block` | `80000` | Proteins the filter holds at a time |
 | `--profile` | `false` | A run of its own: each sampled protein's cost by `hmmsearch` and by kfpfam (`--kfpfam_mode`), on the same proteins (below) |
+| `--faa` | | With `--profile`: these sequences instead of the release's sample, in one `PROFILE` task, e.g. read ORFs. Integer ids (`>1`, `>2`, ...) |
 
 A model in the HMM file with no threshold is an error. A `-` in the table is not: that model never
 passes, and shows only with `--weak_evalue`.
@@ -102,7 +103,8 @@ its cut as a GA line and no ACC, so it is named by its NAME (`wee<n>`). `COLLECT
 A call's own setup is paid once per model in a batch, so each timed search has an empty one's taken off, and each tool's
 per-protein times are scaled to sum to the same search run as `SEARCH` runs it, on the chunk at once (`scale` in
 `profile.run.json`, about 1.1 and 1.35 on the laptop: the profiles don't stay in cache one protein at a time). The
-sample is `protein_id % --sample == 0`, so the same proteins for every run, engine and collection.
+sample is `protein_id % --sample == 0`, so the same proteins for every run, engine and collection. With `--faa`, PLAN and
+FASTA don't run: the file's sequences are profiled as they are, so read ORFs can be set against proteins of the same lengths.
 `profile.lengths.tsv` and `profile.models.tsv` are by protein and by true model length; `profile_plot.py plot` draws them
 (matplotlib, which the workflow's environment needn't have).
 

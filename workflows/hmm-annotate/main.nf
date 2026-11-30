@@ -421,6 +421,9 @@ workflow {
     if (flag(params.profile) && (params.engine != 'kfpfam' || flag(params.members))) {
         error "--profile times hmmsearch and kfpfam (--kfpfam_mode) on the same proteins: leave --engine kfpfam, without --members"
     }
+    if (params.faa && !flag(params.profile)) {
+        error "--faa is profiled in place of the release's proteins: it needs --profile true"
+    }
     if (params.check_sample as int > 0 && !flag(params.domains)) {
         error "--check_sample compares domains: it needs --domains true"
     }
@@ -436,17 +439,26 @@ workflow {
     def tables = file("${projectDir}/tables.py", checkIfExists: true)
     def seeds = file("${projectDir}/seeds.py", checkIfExists: true)
     PREP(file(params.hmm, checkIfExists: true), table, [annotate, tables, seeds])
-    ch_chunks = PLAN().splitCsv(sep: '\t', header: true)
-        .map { r -> ['real', r.chunk as int, r.lo as long, r.hi as long, r.proteins as long] }
-        .ifEmpty { error "nothing to search: no protein is in the sample, or no cluster of --min_cluster" }
-    FASTA(ch_chunks)
     if (flag(params.profile)) {
-        // a run of its own: both tools on the sample's proteins, timed per protein, and nothing else
+        // a run of its own: both tools on the sample's proteins (or --faa's sequences), timed per protein, and nothing else
+        def ch_faa
+        if (params.faa) {
+            ch_faa = channel.of(['faa', 0, file(params.faa, checkIfExists: true), []])
+        } else {
+            FASTA(PLAN().splitCsv(sep: '\t', header: true)
+                .map { r -> ['real', r.chunk as int, r.lo as long, r.hi as long, r.proteins as long] }
+                .ifEmpty { error "nothing to search: no protein is in the sample" })
+            ch_faa = FASTA.out
+        }
         def profiling = [annotate, file("${projectDir}/profile.py", checkIfExists: true)]
-        PROFILE(FASTA.out, PREP.out.hmm, PREP.out.prep, PREP.out.index, PREP.out.thresholds, profiling)
+        PROFILE(ch_faa, PREP.out.hmm, PREP.out.prep, PREP.out.index, PREP.out.thresholds, profiling)
         PROFILE_SUMMARY(PROFILE.out.proteins.collect(), PROFILE.out.pairs.collect(), PROFILE.out.run.collect(),
             file("${projectDir}/profile_plot.py", checkIfExists: true))
     } else {
+        ch_chunks = PLAN().splitCsv(sep: '\t', header: true)
+            .map { r -> ['real', r.chunk as int, r.lo as long, r.hi as long, r.proteins as long] }
+            .ifEmpty { error "nothing to search: no protein is in the sample, or no cluster of --min_cluster" }
+        FASTA(ch_chunks)
         ch_search = FASTA.out.map { arm, chunk, faa, counts -> [arm, chunk, faa, counts, []] }
         if (params.engine == 'nail') {
             NAIL_SEED(FASTA.out.map { _arm, chunk, faa, _counts -> [chunk, faa] }, PREP.out.hmm)

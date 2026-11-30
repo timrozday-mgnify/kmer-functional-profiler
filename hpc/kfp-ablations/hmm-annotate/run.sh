@@ -36,6 +36,10 @@
 #                                  uv run --with matplotlib python workflows/hmm-annotate/profile_plot.py plot <dir>/profile
 #                                  SAMPLE=100000 is some tens of thousands of proteins (protein_id % SAMPLE == 0: the same
 #                                  proteins every time, for every collection and engine)
+#   FAA=<orfs.faa>                 with PROFILE=true: these sequences instead of the release's sample, in one task, e.g. read
+#                                  ORFs (integer ids: >1, >2, ...); results-<...>-profile-<engine>-<faa name>[-<settings>]/
+#   BAND=16 DIAGONALS=all BLOCK=   kfpfam's band, diagonals and block (default 15, any, 80000); BAND=16 DIAGONALS=all are
+#                                  the reads' settings (r100). BLOCK=400000 holds a read chunk's ORFs in one block
 #   SAMPLE=1000                    1 in N proteins, and full hmmsearch on 1 in CHECK (10) of those
 #                                  (none for ENGINE=hmmsearch, but its MEMBERS)
 #   RELEASE=<mirror>               a local mirror instead of the FTP site. Worth having: even 1 in 1,000
@@ -49,6 +53,8 @@
 #   PFAM=39.0 ENGINE=hmmsearch SAMPLE=1 sbatch run.sh                              # or a kfpfam mode
 #   PFAM=38.1 ENGINE=release SAMPLE=1 sbatch run.sh                                # the release's 38.2 domains, aligned
 #   PFAM=38.2 PROFILE=true SAMPLE=100000 sbatch run.sh                             # cost per protein, both tools
+#   PFAM=38.1 PROFILE=true FAA=reads-ERR10889147.faa sbatch run.sh                 # the same on read ORFs, the proteins' settings
+#   PFAM=38.1 PROFILE=true FAA=reads-ERR10889147.faa BAND=16 DIAGONALS=all sbatch --dependency=afterany:<that job> run.sh  # reads' settings
 #   COLLECTION=weefams HMM=<weefams.hmm> sbatch run.sh                             # weefams by kfpfam top
 # kfpfam's and nail's speed against hmmsearch's on the HPC's CPUs, and what it misses: benchmark.sh
 # One at a time in this directory: they share its work/ and -resume cache.
@@ -78,6 +84,7 @@ check=${CHECK:-10}
 members=${MEMBERS:-false}
 min_cluster=${MIN_CLUSTER:-1}
 profile=${PROFILE:-false}
+faa=${FAA:-}
 case $members in
     false | true | fast | top | nail) ;;
     *) echo "MEMBERS=$members: false, true, fast, top or nail" >&2; exit 1 ;;
@@ -105,6 +112,10 @@ if [[ $min_cluster != 1 && -z $filter ]]; then
 fi
 if [[ $profile == true && ( $engine != kfpfam-* || $members != false ) ]]; then
     echo "PROFILE=true times hmmsearch against ENGINE=kfpfam-top or kfpfam-fast, without MEMBERS" >&2
+    exit 1
+fi
+if [[ -n $faa && $profile != true ]]; then
+    echo "FAA is profiled in place of the release's proteins: PROFILE=true" >&2
     exit 1
 fi
 if [[ $sample == 1 || $profile == true || ( $engine == hmmsearch && $members == false ) ]]; then check=0; fi
@@ -143,7 +154,17 @@ if [[ -n $filter ]]; then
     if [[ $min_cluster != 1 ]]; then engine+=-min$min_cluster; fi
 fi
 if [[ $profile == true ]]; then args+=(--profile true); engine=profile-$engine; fi
+settings=
+if [[ -n ${BAND:-} ]]; then args+=(--kfpfam_band "$BAND"); settings+=-band$BAND; fi
+if [[ -n ${DIAGONALS:-} ]]; then args+=(--kfpfam_diagonals "$DIAGONALS"); settings+=-$DIAGONALS; fi
+if [[ -n ${BLOCK:-} ]]; then args+=(--kfpfam_block "$BLOCK"); settings+=-block$BLOCK; fi
+tag=$sample   # the results' name: the sample rate, or the FASTA's name, then any kfpfam settings
+if [[ -n $faa ]]; then
+    args+=(--faa "$(realpath "$faa")")
+    tag=$(basename "${faa%.gz}"); tag=${tag%.*}
+fi
+tag+=$settings
 nextflow run "$WF/hmm-annotate" -c ../site.config \
     ${RELEASE:+--release "$RELEASE"} --kfpfam_sif "$(realpath "$SIF")" "${args[@]}" \
     --targets "$targets" --sample "$sample" --check_sample "$check" \
-    --outdir "results-$name-$engine-$sample" -resume
+    --outdir "results-$name-$engine-$tag" -resume
