@@ -959,3 +959,17 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
     thread; tie sets are held in memory for a family at a time, about 2× their entries in bytes × 12 (estimated a
     few GB for the largest family of SRR12324253, which had 2.1 B tied entries in all). Pending: the kfp-lookup image
     rebuilt, run 2 of the pipeline's lookup, then `lookup-zymo` again on it.
+- 2026-11-30: **Run 2 of the pipeline's lookup on Codon** (kfp 10c7759 + a0104da: parallel and lazy decode, margin
+  40, batched first stage, parts of 250 MB of alignments; same bundle, same alignments, no tie-break yet), against
+  run 1, all 11 pfam-arms libraries:
+
+  | | Run 1 | Run 2 |
+  |---|---|---|
+  | CPU-h, all 11 | 327 | 189 (1.5–2.1× less a library) |
+  | Wall, a library | 1.7–10.6 h | 0.6–1.7 h (2.0–6.3× less; 1–6 parts in parallel) |
+  | Peak RSS | 35–46 GB | 16.5–29.6 GB |
+  | Reads called | | the same to 148 reads in 13 M (ERR4334731), 0–7 elsewhere |
+
+  `PFAM_LOOKUP_MERGE` takes 2–42 s. The CPU saving is smaller than the slice's banded-row saving suggested, so
+  something else now dominates; the stage timers in each task's `.command.err` say what (not copied yet). The
+  parts. request came down from 64 GB to 32 GB (raw-reads pipeline, the same day).
