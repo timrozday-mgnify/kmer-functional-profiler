@@ -1,0 +1,278 @@
+"""The lookup's calls on Zymo mock reads against the reads' source genes, at full scale
+(hpc/kfp-ablations/lookup-zymo). The slice's zymo.py, with the sample's called proteins in place
+of an exhaustive search.
+
+  zymo_lookup.py sample  --reads S_pfam_lookup.reads.parquet --alignments S_pfam_alignments.parquet
+                         --n 20000 --out PREFIX            PREFIX.sample.parquet, PREFIX.reads.faa
+  zymo_lookup.py pick    --sample PREFIX.sample.parquet --read-hits A.tsv --genes genes.faa
+                         --ref ref.faa --out PREFIX        PREFIX.genes.faa, PREFIX.calls.faa
+  zymo_lookup.py measure --sample ... --read-hits A.tsv --gene-hits B.tsv --call-hits C.tsv
+                         --out PREFIX                      PREFIX.calls.parquet, PREFIX.summary.tsv
+  zymo_lookup.py check   the self-check
+
+A read is one per sequenced read: the alignment behind its best call at or over the floor, as
+bundle.py profile counts reads. Its gene: the standard's genes its residues hit at >= 95% identity
+over >= 95% of the residues (A, DIAMOND reads -> genes), ties at the best bit score kept. A gene's
+truth: the proteins of the sample's called set (mapref.py ref) its whole protein scores best
+against (B, genes -> ref). So a protein no read of the sample was called to cannot be truth: a
+gene whose true cluster was never called is scored against the next best, which flatters the
+lookup, if at all, only for genes no read found.
+
+measure, per read with a gene:
+  right         the call is among a gene's best proteins
+  ratio         the gene's bit score against the call over its best (C, genes -> the calls)
+  cluster_like  the call and a gene at >= 90% identity over >= 80% of both: they would share an
+                MGnify90 cluster, or near enough
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+import polars as pl
+
+A_COLS = ["qid", "gene", "pident", "length", "qstart", "qend", "qlen", "bits"]
+B_COLS = [
+    "gene",
+    "protein",
+    "pident",
+    "length",
+    "qstart",
+    "qend",
+    "qlen",
+    "sstart",
+    "send",
+    "slen",
+    "bits",
+]
+SIM_BINS = [0.7, 0.9, 0.99999]
+SIM_LABELS = ["<.7", ".7-.9", ".9-1", "1"]
+
+
+def best_calls(reads: Path, floor: float) -> pl.DataFrame:
+    """Each read's best call at or over the floor, with its alignment's qid (its row)."""
+    return (
+        pl.scan_parquet(reads)
+        .filter(pl.col("protein").is_not_null() & (pl.col("similarity") >= floor))
+        .sort("score", "qid", descending=[True, False])
+        .unique("read", keep="first")
+        .with_columns(protein=pl.col("protein").str.slice(4).cast(pl.Int64))
+        .collect()
+    )
+
+
+def sample(a: argparse.Namespace) -> None:
+    c = best_calls(a.reads, a.floor)
+    s = c.sample(min(a.n, c.height), seed=a.seed).sort("qid")
+    res = (
+        pl.scan_parquet(a.alignments)
+        .select("residues")
+        .with_row_index("qid")
+        .filter(pl.col("qid").is_in(s["qid"].implode()))
+        .collect()
+    )
+    s = s.join(res, on="qid")
+    s.write_parquet(f"{a.out}.sample.parquet")
+    with open(f"{a.out}.reads.faa", "w") as f:
+        for q, r in s.select("qid", "residues").iter_rows():
+            f.write(f">{q}\n{r}\n")
+    print(f"{s.height} of {c.height} called reads", file=sys.stderr)
+
+
+def tsv(path: Path, cols: list[str]) -> pl.DataFrame:
+    return pl.read_csv(
+        path,
+        separator="\t",
+        has_header=False,
+        new_columns=cols,
+        raise_if_empty=False,
+        schema_overrides={cols[0]: pl.String, cols[1]: pl.String},
+    )
+
+
+def read_genes(a_tsv: Path) -> pl.DataFrame:
+    """qid -> genes: >= 95% identity over >= 95% of its residues, ties at the best score."""
+    a = tsv(a_tsv, A_COLS).filter(
+        (pl.col("pident") >= 95)
+        & ((pl.col("qend") - pl.col("qstart") + 1) >= 0.95 * pl.col("qlen"))
+    )
+    return (
+        a.filter(pl.col("bits") == pl.col("bits").max().over("qid"))
+        .select(pl.col("qid").cast(pl.UInt32), "gene")
+        .unique()
+    )
+
+
+def fasta(path: Path, keep: set[str]):
+    name, seq = None, []
+    with open(path) as f:
+        for line in f:
+            if line.startswith(">"):
+                if name in keep:
+                    yield name, "".join(seq)
+                name, seq = line[1:].split()[0], []
+            else:
+                seq.append(line.strip())
+    if name in keep:
+        yield name, "".join(seq)
+
+
+def pick(a: argparse.Namespace) -> None:
+    s = pl.read_parquet(a.sample)
+    g = set(read_genes(a.read_hits)["gene"].to_list())
+    calls = set(s["protein"].cast(pl.String).to_list())
+    for path, keep, out in ((a.genes, g, "genes"), (a.ref, calls, "calls")):
+        n = 0
+        with open(f"{a.out}.{out}.faa", "w") as f:
+            for name, seq in fasta(path, keep):
+                f.write(f">{name}\n{seq}\n")
+                n += 1
+        print(f"{out}: {n} of {len(keep)}", file=sys.stderr)
+
+
+def score(s: pl.DataFrame, rg: pl.DataFrame, b: pl.DataFrame, c: pl.DataFrame) -> pl.DataFrame:
+    """Per sampled read: gene found, gene in the called set, right, ratio, cluster_like."""
+    best = b.filter(pl.col("bits") == pl.col("bits").max().over("gene"))
+    best_bits = best.group_by("gene").agg(best_bits=pl.col("bits").first())
+    right = (
+        rg.join(s.select("qid", "protein"), on="qid")
+        .join(best.select("gene", "protein"), on=["gene", "protein"], how="semi")
+        .select("qid")
+        .unique()
+        .with_columns(right=pl.lit(True))
+    )
+    pair = (
+        c.with_columns(
+            qcov=(pl.col("qend") - pl.col("qstart") + 1) / pl.col("qlen"),
+            scov=(pl.col("send") - pl.col("sstart") + 1) / pl.col("slen"),
+        )
+        .sort("bits", descending=True)
+        .unique(["gene", "protein"], keep="first")
+    )
+    per = (
+        rg.join(s.select("qid", "protein"), on="qid")
+        .join(best_bits, on="gene", how="left")
+        .join(pair, on=["gene", "protein"], how="left")
+        .with_columns(
+            ratio=pl.min_horizontal(pl.col("bits").fill_null(0) / pl.col("best_bits"), pl.lit(1.0)),
+            cluster_like=(
+                (pl.col("pident") >= 90) & (pl.col("qcov") >= 0.8) & (pl.col("scov") >= 0.8)
+            ).fill_null(False),
+        )
+        .group_by("qid")
+        .agg(
+            genes=pl.col("gene").n_unique(),
+            gene=pl.col("gene").sort().first(),
+            in_ref=pl.col("best_bits").is_not_null().any(),
+            ratio=pl.col("ratio").max(),
+            cluster_like=pl.col("cluster_like").any(),
+        )
+    )
+    return (
+        s.drop("residues")
+        .join(per, on="qid", how="left")
+        .join(right, on="qid", how="left")
+        .with_columns(
+            has_gene=pl.col("genes").is_not_null(),
+            in_ref=pl.col("in_ref").fill_null(False),
+            right=pl.col("right").fill_null(False),
+            cluster_like=pl.col("cluster_like").fill_null(False),
+            sim_bin=pl.col("similarity").cut(SIM_BINS, labels=SIM_LABELS, left_closed=True),
+            tied=pl.when(pl.col("ties") > 1).then(pl.lit("tied")).otherwise(pl.lit("unique")),
+        )
+    )
+
+
+def summarise(x: pl.DataFrame, by: list[str]) -> pl.DataFrame:
+    g = x.filter("in_ref")
+    head = x.group_by(by).agg(
+        reads=pl.len(), has_gene=pl.col("has_gene").mean(), in_ref=pl.col("in_ref").sum()
+    )
+    tail = g.group_by(by).agg(
+        right=pl.col("right").mean(),
+        cluster_like=pl.col("cluster_like").mean(),
+        ratio_ge95=(pl.col("ratio") >= 0.95).mean(),
+        ratio_median=pl.col("ratio").median(),
+    )
+    return head.join(tail, on=by, how="left")
+
+
+def measure(a: argparse.Namespace) -> None:
+    s = pl.read_parquet(a.sample).with_columns(pl.col("protein").cast(pl.String))  # DIAMOND's ids
+    x = score(s, read_genes(a.read_hits), tsv(a.gene_hits, B_COLS), tsv(a.call_hits, B_COLS))
+    x = x.with_columns(pl.col("sim_bin").cast(pl.String))
+    x.write_parquet(f"{a.out}.calls.parquet")
+    parts = [
+        summarise(x.with_columns(slice=pl.lit("all")), ["slice"]),
+        summarise(x.rename({"tied": "slice"}), ["slice"]),
+        summarise(x.with_columns(slice="similarity " + pl.col("sim_bin")), ["slice"]),
+    ]
+    out = (
+        pl.concat(parts).with_columns(sample=pl.lit(a.name)).select("sample", pl.exclude("sample"))
+    )
+    out.write_csv(f"{a.out}.summary.tsv", separator="\t", float_precision=4)
+    with pl.Config(tbl_rows=20, tbl_cols=20):
+        print(out)
+
+
+def check() -> None:
+    """Three reads: one right, one wrong but in the cluster, one with no gene."""
+    s = pl.DataFrame(
+        {
+            "qid": [0, 1, 2],
+            "read": ["r0", "r1", "r2"],
+            "similarity": [1.0, 0.95, 0.8],
+            "ties": [1, 3, 1],
+            "protein": [10, 11, 12],
+            "residues": ["A", "B", "C"],
+        },
+        schema_overrides={"qid": pl.UInt32},
+    )
+    rg = pl.DataFrame({"qid": [0, 1], "gene": ["g", "g"]}, schema_overrides={"qid": pl.UInt32})
+    b = pl.DataFrame(
+        [
+            ("g", "10", 99, 100, 1, 100, 100, 1, 100, 100, 200.0),
+            ("g", "11", 95, 100, 1, 100, 100, 1, 100, 100, 180.0),
+        ],
+        schema=B_COLS,
+        orient="row",
+    )
+    x = score(s.with_columns(pl.col("protein").cast(pl.String)), rg, b, b).sort("qid")
+    assert x["has_gene"].to_list() == [True, True, False]
+    assert x["right"].to_list() == [True, False, False]
+    assert x["cluster_like"].to_list() == [True, True, False]
+    assert abs(x["ratio"][1] - 0.9) < 1e-9 and x["ratio"][0] == 1.0
+    assert x["tied"].to_list() == ["unique", "tied", "unique"]
+    print("ok")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sp = sub.add_parser("sample")
+    sp.add_argument("--reads", type=Path, required=True)
+    sp.add_argument("--alignments", type=Path, required=True)
+    sp.add_argument("--n", type=int, default=20000)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--floor", type=float, default=0.4)
+    sp.add_argument("--out", required=True)
+    pk = sub.add_parser("pick")
+    pk.add_argument("--sample", type=Path, required=True)
+    pk.add_argument("--read-hits", type=Path, required=True)
+    pk.add_argument("--genes", type=Path, required=True)
+    pk.add_argument("--ref", type=Path, required=True)
+    pk.add_argument("--out", required=True)
+    m = sub.add_parser("measure")
+    m.add_argument("--sample", type=Path, required=True)
+    m.add_argument("--read-hits", type=Path, required=True)
+    m.add_argument("--gene-hits", type=Path, required=True)
+    m.add_argument("--call-hits", type=Path, required=True)
+    m.add_argument("--name", required=True)
+    m.add_argument("--out", required=True)
+    sub.add_parser("check")
+    a = p.parse_args()
+    {"sample": sample, "pick": pick, "measure": measure, "check": lambda _: check()}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

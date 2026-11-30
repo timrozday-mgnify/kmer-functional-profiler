@@ -35,6 +35,8 @@ cd kfp-ablations/hmm-annotate && PFAM=38.2 sbatch run.sh   # then PFAM=39.0
 cd kfp-ablations/lookup-index && HMM=... sbatch run.sh
 # then profile Pfam alignments that exist already (the B11 arms'), without re-running the pipeline:
 cd kfp-ablations/lookup-profile && HMM=... PARQUETS='...' ./run.sh
+# the lookup's calls on the Zymo mocks against the reads' source genes (B9's refs); its header says what it reads:
+cd kfp-ablations/lookup-zymo && RESULTS=... REFS=... sbatch run.sh
 # MGnify90 residue scan on one very large family (workflows/pfam-anchor/lookup/REPORT.md), any time; its header says what it reads:
 cd kfp-ablations/pfam-anchor-large && FAMILY=5 PARQUETS='...' PFAM=... ./run.sh submit
 # clusters with a Pfam hit (plan, phase 6), any time:
