@@ -42,9 +42,10 @@ BTOP = re.compile(r"(\d+)|(..)")
 
 
 def mate_id(name: str) -> str:
-    """A read's pair id: its first word less any /1 or /2."""
+    """A read's pair id: its first word less any /1 or /2, or _1 or _2 (the raw-reads pipeline's
+    unmerged mates)."""
     name = name.split()[0]
-    return name[:-2] if name[-2:] in ("/1", "/2") else name
+    return name[:-2] if name[-2:] in ("/1", "/2", "_1", "_2") else name
 
 
 def runs(btop: str) -> list[str]:
@@ -195,6 +196,7 @@ def measure(a: argparse.Namespace) -> None:
 
 def check() -> None:
     assert mate_id("ERR1.5/1 x") == "ERR1.5" and mate_id("ERR1.5 merged") == "ERR1.5"
+    assert mate_id("ERR1.5_2") == "ERR1.5"
     assert runs("4AG3-K2") == ["11110111", "11"]
     assert runs("5\\A3") == ["11111", "111"]  # DIAMOND's frameshift ends the run
     assert seeded(["1101111"], SHAPES["k4"]) and not seeded(["1110111"], SHAPES["k4"])
