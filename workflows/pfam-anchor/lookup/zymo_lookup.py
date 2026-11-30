@@ -20,6 +20,8 @@ lookup, if at all, only for genes no read found.
 
 measure, per read with a gene:
   right         the call is among a gene's best proteins
+  right_any     one of the lookup's candidates (bundle.py's `proteins`) is
+  ambiguous     the lookup gave more than one candidate
   ratio         the gene's bit score against the call over its best (C, genes -> the calls)
   cluster_like  the call and a gene at >= 90% identity over >= 80% of both: they would share an
                 MGnify90 cluster, or near enough
@@ -141,6 +143,25 @@ def score(s: pl.DataFrame, rg: pl.DataFrame, b: pl.DataFrame, c: pl.DataFrame) -
         .unique()
         .with_columns(right=pl.lit(True))
     )
+    # the lookup's candidates (bundle.py's `proteins`): right_any if the truth is among them
+    if "proteins" in s.columns:
+        cand = (
+            s.select("qid", protein="proteins")
+            .explode("protein", empty_as_null=True)
+            .drop_nulls()
+            .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64).cast(pl.String))
+        )
+        right_any = (
+            rg.join(cand, on="qid")
+            .join(best.select("gene", "protein"), on=["gene", "protein"], how="semi")
+            .select("qid")
+            .unique()
+            .with_columns(right_any=pl.lit(True))
+        )
+        ambiguous = pl.col("proteins").list.len().fill_null(0) > 1
+    else:
+        right_any = right.rename({"right": "right_any"})
+        ambiguous = pl.lit(False)
     pair = (
         c.with_columns(
             qcov=(pl.col("qend") - pl.col("qstart") + 1) / pl.col("qlen"),
@@ -172,8 +193,11 @@ def score(s: pl.DataFrame, rg: pl.DataFrame, b: pl.DataFrame, c: pl.DataFrame) -
         s.drop("residues")
         .join(per, on="qid", how="left")
         .join(right, on="qid", how="left")
+        .join(right_any, on="qid", how="left")
         .with_columns(
             has_gene=pl.col("genes").is_not_null(),
+            right_any=pl.col("right_any").fill_null(False),
+            ambiguous=ambiguous,
             in_ref=pl.col("in_ref").fill_null(False),
             right=pl.col("right").fill_null(False),
             cluster_like=pl.col("cluster_like").fill_null(False),
@@ -190,6 +214,8 @@ def summarise(x: pl.DataFrame, by: list[str]) -> pl.DataFrame:
     )
     tail = g.group_by(by).agg(
         right=pl.col("right").mean(),
+        right_any=pl.col("right_any").mean(),
+        ambiguous=pl.col("ambiguous").mean(),
         cluster_like=pl.col("cluster_like").mean(),
         ratio_ge95=(pl.col("ratio") >= 0.95).mean(),
         ratio_median=pl.col("ratio").median(),
@@ -237,7 +263,12 @@ def check() -> None:
         schema=B_COLS,
         orient="row",
     )
+    s = s.with_columns(
+        proteins=pl.Series([["MGYP000000000010"], ["MGYP000000000011", "MGYP000000000010"], None])
+    )
     x = score(s.with_columns(pl.col("protein").cast(pl.String)), rg, b, b).sort("qid")
+    assert x["right_any"].to_list() == [True, True, False]
+    assert x["ambiguous"].to_list() == [False, True, False]
     assert x["has_gene"].to_list() == [True, True, False]
     assert x["right"].to_list() == [True, False, False]
     assert x["cluster_like"].to_list() == [True, True, False]

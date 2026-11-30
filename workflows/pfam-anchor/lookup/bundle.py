@@ -34,7 +34,10 @@ its representative.
 
 profile writes PREFIX.<scheme>.tsv (label, reads, mean similarity), PREFIX.reads.parquet (every
 alignment's call, weak ones too) and PREFIX.summary.json. A read counts once a scheme, for its
-best-scoring alignment; calls under --floor of the read's own score are dropped.
+best-scoring alignment; calls under --floor of the read's own score are dropped. Where several
+proteins tie for a read's best score, `protein` is the one bundle-query's EM over the family's reads
+gives the most of it (`share`); `proteins` lists every protein with 0.1 of the read or more, so a
+genuinely ambiguous read keeps them all.
 """
 
 import argparse
@@ -485,7 +488,7 @@ def profile(a: argparse.Namespace) -> None:
         calls,
         separator="\t",
         has_header=False,
-        schema=dict.fromkeys(names, pl.Int64),
+        schema={**dict.fromkeys(names, pl.Int64), "share": pl.Float64, "cands": pl.String},
         raise_if_empty=False,  # a sample with no alignment
     )
     tmp.unlink()
@@ -510,11 +513,15 @@ def profile(a: argparse.Namespace) -> None:
             .drop("name")
         )
     x = x.drop("fam")
+    mgyp = lambda e: pl.format("MGYP{}", e.cast(pl.String).str.zfill(12))  # noqa: E731
     x = x.with_columns(
-        protein=pl.when(pl.col("acc") > 0).then(
-            pl.format("MGYP{}", pl.col("acc").cast(pl.String).str.zfill(12))
-        )
-    ).drop("acc")
+        protein=pl.when(pl.col("acc") > 0).then(mgyp(pl.col("acc"))),
+        # the tie broken by abundance (bundle-query's EM over the family's reads), and every
+        # protein with 0.1 of the read or more: several where the read is genuinely ambiguous
+        proteins=pl.when(pl.col("acc") > 0).then(
+            pl.col("cands").str.split(",").list.eval(mgyp(pl.element().cast(pl.Int64)))
+        ),
+    ).drop("acc", "cands")
     if nparts > 1:  # merge writes the rest, from every part: a read's best call may be in another
         x.write_parquet(f"{a.out}.reads.parquet")
         print(f"part {a.part}: {x.height} alignments in {d['acc'].n_unique()} families")
@@ -560,6 +567,10 @@ def summarise(x: pl.DataFrame, m: dict, out: str, floor: float) -> None:
         "reads": reads,
         "reads_called": best.height,
         "reads_under_floor": reads - best.height,
+        # called reads whose tie the EM could not break: several proteins with 0.1 of it or more
+        "reads_ambiguous": int((best["proteins"].list.len() > 1).sum())
+        if "proteins" in best.columns
+        else None,
         "floor": floor,
         "pfam": m["pfam"],
         "mgnify": m["mgnify"],

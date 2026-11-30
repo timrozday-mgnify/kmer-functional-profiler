@@ -419,5 +419,5 @@ with tempfile.TemporaryDirectory() as tmp:
             d / "mm2.hmm",
         )
         got.append(pl.read_parquet(d / f"q{b}.reads.parquet").sort("read").drop("qid").rows())
-    assert got[0] == got[1] and got[0][0][-1] == "MGYP000000000101", got
+    assert got[0] == got[1] and got[0][0][-2] == "MGYP000000000101", got  # protein, then proteins
 print("all bundle tests pass")

@@ -893,3 +893,69 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
   Details: `workflows/pfam-anchor/lookup/REPORT.md`, "Query speed". Pending: margins on PF00005 (pfam-anchor-large), the
   rebuilt kfp-lookup image, and Codon's timings.
 - 2026-11-27: `bundle.py profile --part I/N` and `bundle.py merge`: a sample's lookup in runs of families of about equal alignments, merged into the same files as one run (byte-identical on the heldout bundle and the pipeline's fixture). The pipeline's `PFAM_LOOKUP` runs in parts of `pfam_lookup_chunk_size` (250 MB), `PFAM_LOOKUP_MERGE` publishes.
+- 2026-11-30: **Mapping, step 1 measured on Codon** (`lookup-map`, 7 of the 11 pfam-arms libraries at full depth; four
+  failed on ENA downloads before the retry fix, c1d025f). The reference is every protein the run-1 lookup called
+  (`mapref.py refs`, from the release's `mgy_protein_sequences.parquet`, no kfp store); DIAMOND `blastx --sensitive
+  -F 15 --top 10` on the first 2 M pairs; mates are those 4 M reads.
+
+  | Run | Set | Proteins | Residues | Mates aligned | ≥ 90% | 70–90% | 50–70% | < 50% | Mates on the lookup's protein | DIAMOND CPU-h / M pairs | RSS | Whole library CPU-h |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | ERR2935805 | zymo | 102 k | 35 M | .80 | .93 | .05 | .01 | .00 | .81 | 0.19 | 2.6 GB | 9 |
+  | ERR2984773 | zymo | 140 k | 45 M | .86 | .87 | .10 | .02 | .00 | .54 | 0.50 | 8.8 GB | 4 |
+  | SRR32629731 | zymo | 138 k | 47 M | .77 | .91 | .06 | .02 | .00 | .32 | 0.22 | 2.4 GB | 2 |
+  | SRR23926920 | zymo | 306 k | 114 M | .88 | .92 | .06 | .02 | .00 | .20 | 0.61 | 8.2 GB | 23 |
+  | ERR6785304 | bird gut | 1.64 M | 544 M | .81 | .77 | .16 | .05 | .01 | .44 | 1.47 | 15.8 GB | 108 |
+  | ERR5866877 | soil | 3.00 M | 835 M | .68 | .43 | .33 | .20 | .05 | .52 | 2.02 | 15.8 GB | 81 |
+  | ERR4334731 | freshwater | 3.92 M | 1,181 M | .54 | .28 | .41 | .25 | .06 | .59 | 1.75 | 14.9 GB | 110 |
+
+  Seeded share of DIAMOND's mates (all bins): two 5-of-9 rulers .971–.999, contiguous k5 .934–.997, k6 .877–.995,
+  Golomb `10110001` .985–.999; the losses are all in the novel samples' 50–70% bins.
+  - **The reference recruits far more than the lookup calls.** 54–88% of mates align to the called proteins, against
+    16% of reads the lookup itself calls; of the pairs aligned, only 24–49% were called by the lookup.
+  - **DIAMOND is affordable as it stands.** 2–110 CPU-h a library at ≤ 16 GB, the same order as the lookup itself
+    (14–85 core-h a library in run 1). Option 3 has to beat this by several times to be worth its code.
+  - **The reference is 40× the plan's guess in novel samples.** At 1.2 G residues a weight-5 shape gives about 27 k
+    chance seeds per 33-residue read frame (the plan assumed 3×10⁷ residues), so option 3 needs weight 6 or more with a
+    two-seed diagonal filter there, which loses 10–12% of the freshwater and soil mates at k6. The Zymo references
+    (35–114 M residues) suit option 3 as planned.
+  - **Mate first helps half the pairs.** For 20–81% of the called pairs' mates (median .52) the best hit is the lookup's
+    own protein; ties across near-identical proteins make this an underestimate.
+  - Pending: the four failed libraries, `lookup-zymo`, and the choice in step 2.
+- 2026-11-30: **Lookup accuracy on the Zymo mocks** (`lookup-zymo`, run-1 calls, 20,000 reads a library, each read's
+  best call; truth: the read's source gene by DIAMOND at ≥ 95% over ≥ 95% of its residues, then the proteins of the
+  sample's called set that gene's whole protein scores best against).
+
+  | Run | Reads with a gene | Right | Right, unique calls (share) | Right, tied calls (share) | Tied: gene's top unique call right |
+  |---|---|---|---|---|---|
+  | ERR2935805 | .98 | .85 | .99 (.79) | .32 (.21) | .99 |
+  | ERR2984773 | .95 | .49 | .95 (.34) | .26 (.66) | .79 |
+  | SRR12829160 | .90 | .48 | .94 (.35) | .23 (.65) | .78 |
+  | SRR12324253 | .98 | .33 | .90 (.18) | .20 (.82) | .67 |
+  | SRR32629731 | .98 | .21 | .80 (.04) | .18 (.96) | .50 |
+  | SRR23926920 | .98 | .16 | .74 (.07) | .13 (.93) | .50 |
+
+  - **A unique call is right; a tied one mostly is not.** Unique calls are right .74–.99. Tied reads (21–96% of reads;
+    median ties 4–39, highest in the D6331 gut mock) are right .13–.32: the read's window is identical in several
+    MGnify proteins, and `bundle.rs` names one by a fixed hash of its id. 87–97% of the wrong tied calls are at
+    similarity 1, and their whole-gene bit score is a median .57–.68 of the gene's best, so the protein named is a
+    different homologue or strain, not a near-twin.
+  - **Other reads resolve most ties.** For tied reads whose gene also has unique reads in the sample, the gene's
+    commonest unique call is right .50–.99 (against .13–.35 as named). At 20,000 reads only 4–47% of tied reads have
+    such a gene; a whole library has far more. So the fix is a per-sample tie-break by abundance (the tie set written
+    out, then an EM over the sample's proteins, in `bundle.py merge`, which sees every read), or the read mapping and
+    `kfp-pileup call`'s EM downstream. Not built.
+  - **Reads under similarity 1** mostly have no gene in the standard (.12–.94 by bin): reads of other organisms or
+    of genes the B9 references lack, not lookup errors.
+- 2026-11-30: **Tie-break by abundance, built** (the user's request after the Zymo result above). `bundle-query` keeps
+  every read's tied clusters and, once a family's reads are scored, runs an EM over that family's clusters
+  (`resolve` in `rs/src/bundle.rs`; reads with the same tied set are one counted term; at most 500 rounds). The
+  cluster named is the one with the highest posterior, an exact tie falling back on the old hash order, so a read
+  with no tie is unchanged. `bundle.py`'s reads table gains `share` (that posterior) and `proteins` (every protein
+  with 0.1 of the read or more, most likely first): clusters that are always tied together keep equal shares, so a
+  genuinely ambiguous read lists them all instead of naming one at random. `summary.json` counts `reads_ambiguous`.
+  `zymo_lookup.py` reports `right_any` (the truth among the candidates) and `ambiguous` beside `right`. Tests: Rust
+  `resolve_breaks_ties_by_abundance`, `test_bundle.py`, `zymo_lookup.py check`.
+  - Limits: the EM is per family (a protein with domains in two families is weighed in each apart) and on one
+    thread; tie sets are held in memory for a family at a time, about 2× their entries in bytes × 12 (estimated a
+    few GB for the largest family of SRR12324253, which had 2.1 B tied entries in all). Pending: the kfp-lookup image
+    rebuilt, run 2 of the pipeline's lookup, then `lookup-zymo` again on it.
