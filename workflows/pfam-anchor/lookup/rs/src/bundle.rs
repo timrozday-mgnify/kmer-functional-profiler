@@ -658,7 +658,7 @@ const AHEAD: usize = 16; // rows prefetched ahead
 struct Shared(*mut u8);
 unsafe impl Sync for Shared {}
 
-/// A read's call after the tie-break: the cluster named, its posterior, and every cluster with at least `CAND` of
+/// A read's call after the tie-break: the cluster named, its posterior, and every cluster with at least `cand()` of
 /// the read, most likely first.
 #[derive(Debug, PartialEq)]
 pub struct Resolved {
@@ -666,8 +666,11 @@ pub struct Resolved {
     pub share: f64,
     pub cands: Vec<u64>,
 }
-/// Posterior a cluster needs to be listed as one of a read's candidates.
-pub const CAND: f64 = 0.1;
+/// Posterior a cluster needs to be listed as one of a read's candidates: 0.1, or `LOOKUP_CAND` (0 lists every tied
+/// cluster, as a truth set wants).
+fn cand() -> f64 {
+    std::env::var("LOOKUP_CAND").ok().and_then(|x| x.parse().ok()).unwrap_or(0.1)
+}
 
 /// Ties broken by abundance: an EM over a family's clusters, each read's tied clusters (`sets`, in the order a tie
 /// in posterior falls back on) the ones it may come from. A cluster that explains many reads, as the read's own
@@ -714,12 +717,13 @@ pub fn resolve(sets: &[Vec<u64>]) -> Vec<Resolved> {
             }
         }
     }
+    let min = cand();
     sets.iter().zip(&ix).map(|(s, i)| {
         let z: f64 = i.iter().map(|&u| pi[u as usize]).sum();
         let post: Vec<f64> = i.iter().map(|&u| if z > 0.0 { pi[u as usize] / z } else { 1.0 / i.len() as f64 }).collect();
         // the first of the highest, so an exact tie names what the hash order named before
         let best = (0..s.len()).fold(None, |b: Option<usize>, j| match b { Some(b) if post[b] >= post[j] => Some(b), _ => Some(j) });
-        let mut c: Vec<usize> = (0..s.len()).filter(|&j| post[j] >= CAND).collect();
+        let mut c: Vec<usize> = (0..s.len()).filter(|&j| post[j] >= min).collect();
         c.sort_by(|&a, &b| post[b].total_cmp(&post[a]).then(a.cmp(&b)));
         match best {
             Some(b) => Resolved { unit: s[b], share: post[b], cands: c.iter().map(|&j| s[j]).collect() },

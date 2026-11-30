@@ -973,3 +973,10 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
   `PFAM_LOOKUP_MERGE` takes 2–42 s. The CPU saving is smaller than the slice's banded-row saving suggested, so
   something else now dominates; the stage timers in each task's `.command.err` say what (not copied yet). The
   parts' request came down from 64 GB to 32 GB (raw-reads pipeline, the same day).
+- 2026-11-30: **lookup-index at release, measured** (Codon, 27 Nov, one fresh run; MGnify 2026_07, Pfam 38.1, from
+  hm-annotate ENGINE=release). The bundle is 135 GiB: `rows.bin` 142.4 GB for 933 M representative and 2.20 B member
+  rows (about 45 bytes a row; the format-4 estimate of 53 GB was for members alone), plus Pfam-A.hmm (2.1 GB). Build:
+  514 tasks, 11.3 core-h used (40.3 reserved), 30 min wall; BUILD 400 tasks of 4 CPUs, longest 4.5 min; peak memory
+  59.7 GB in the group holding PF00005 alone (64 GB requested), 27.5 GB in the next; MEMBERSHIP 16 min, 23.8 GB; about
+  2 TB read and written in the work directory. With the alignment step (hm-annotate release, 734 core-h used), about
+  745 core-h a release. `bundle.py verify`: 3 files as built.
