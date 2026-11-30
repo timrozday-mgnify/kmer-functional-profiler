@@ -3,12 +3,17 @@
 
   mapref.py ref     --reads S_pfam_lookup.reads.parquet --store 'members.bucket*.parquet'
                     --out ref.faa [--floor 0.4]
+  mapref.py refs    --reads S1_..reads.parquet S2_... --release <MGnify release dir or https prefix>
+                    --out-dir DIR [--floor 0.4]
   mapref.py measure --reads S_pfam_lookup.reads.parquet --ref ref.faa
                     --diamond r1.tsv r2.tsv --out PREFIX
   mapref.py check   the self-check
 
 ref: the representative of every cluster a read was called to (its best call at or over --floor,
 as bundle.py profile counts them), from the release's members tables (kfp's store).
+refs: the same for several samples from the release itself (mgy_protein_sequences.parquet), in one
+scan of it: DIR/called.parquet (every sample's proteins), DIR/<sample>/ref.{faa,json}, the sample
+named as the reads file less _pfam_lookup.reads.parquet.
 
 measure reads DIAMOND lines of each mate, ``qseqid sseqid pident length bitscore btop``, and
 writes PREFIX.summary.json (reference size, mates and pairs aligned, a pair's lookup protein
@@ -113,6 +118,47 @@ def ref(a: argparse.Namespace) -> None:
     )
 
 
+def refs(a: argparse.Namespace) -> None:
+    import duckdb
+
+    calls = {
+        p.name.removesuffix("_pfam_lookup.reads.parquet"): called(p, a.floor)["protein"].unique()
+        for p in a.reads
+    }
+    wanted = pl.DataFrame({"protein_id": pl.concat(list(calls.values())).unique()})  # noqa: F841
+    a.out_dir.mkdir(parents=True, exist_ok=True)
+    cache = a.out_dir / "called.parquet"
+    if not cache.exists():
+        con = duckdb.connect()
+        con.execute(f"SET threads = {a.threads}")
+        con.execute("SET temp_directory = 'duckdb_tmp'")
+        if a.release.startswith("http"):
+            con.execute("INSTALL httpfs; LOAD httpfs")
+        # ponytail: one whole scan of the release (~1 TB), as ids are spread over every row group
+        con.execute(
+            "COPY (SELECT s.protein_id, s.sequence FROM "
+            f"read_parquet('{a.release}/mgy_protein_sequences.parquet') s "
+            "SEMI JOIN wanted w ON s.protein_id = w.protein_id) "
+            f"TO '{cache}.tmp' (FORMAT parquet, COMPRESSION zstd)"
+        )
+        Path(f"{cache}.tmp").rename(cache)
+    seqs = pl.read_parquet(cache)
+    for name, ids in calls.items():
+        s = seqs.join(pl.DataFrame({"protein_id": ids}), on="protein_id").sort("protein_id")
+        d = a.out_dir / name
+        d.mkdir(exist_ok=True)
+        with open(d / "ref.faa", "w") as f:
+            for pid, seq in s.iter_rows():
+                f.write(f">{pid}\n{seq}\n")
+        info = {
+            "proteins": len(ids),
+            "written": s.height,
+            "residues": int(s["sequence"].str.len_bytes().sum()),
+        }
+        (d / "ref.json").write_text(json.dumps(info) + "\n")
+        print(name, json.dumps(info))
+
+
 def best_lines(path: Path, mate: int) -> pl.DataFrame:
     names = ["qseqid", "sseqid", "pident", "length", "bitscore", "btop"]
     d = pl.read_csv(
@@ -213,6 +259,12 @@ def main() -> None:
     r.add_argument("--store", type=Path, nargs="+", required=True)
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--floor", type=float, default=0.4)
+    rs = sub.add_parser("refs")
+    rs.add_argument("--reads", type=Path, nargs="+", required=True)
+    rs.add_argument("--release", required=True)
+    rs.add_argument("--out-dir", type=Path, required=True)
+    rs.add_argument("--floor", type=float, default=0.4)
+    rs.add_argument("--threads", type=int, default=8)
     m = sub.add_parser("measure")
     m.add_argument("--reads", type=Path, required=True)
     m.add_argument("--ref", type=Path, required=True)
@@ -221,7 +273,7 @@ def main() -> None:
     m.add_argument("--floor", type=float, default=0.4)
     sub.add_parser("check")
     a = p.parse_args()
-    {"ref": ref, "measure": measure, "check": lambda _: check()}[a.cmd](a)
+    {"ref": ref, "refs": refs, "measure": measure, "check": lambda _: check()}[a.cmd](a)
 
 
 if __name__ == "__main__":

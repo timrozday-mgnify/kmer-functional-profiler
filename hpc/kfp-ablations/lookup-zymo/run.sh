@@ -14,6 +14,7 @@
 #   RESULTS   the arm's results: <sample>/function-summary/pfam/<sample>_pfam_{lookup.reads,alignments}.parquet
 #   REFS      B9's references: std/genes/*.faa and d6331/genes/*.faa (nar-review-response data/B9/truth/refs)
 #   N=20000  SEED=0  FLOOR=0.4  SAMPLES='ERR2984773 ...' (the six Zymo runs by default)
+#   the called proteins: ../lookup-map/results/<sample>/ref.faa (lookup-map's refs.sh, from the release), else
 #   STORE='../release-tiers/results-standard/members.bucket*.parquet'
 # Read, in results/:
 #   summary.tsv               every sample: reads, has_gene, right, cluster_like, ratio, by ties and similarity
@@ -21,8 +22,6 @@
 # Re-running skips the steps whose output is there.
 source ../common.sh
 : "${RESULTS:?the arm's results directory}" "${REFS:?B9's truth refs, with std/ and d6331/}"
-STORE=${STORE:-../release-tiers/results-standard/members.bucket*.parquet}
-compgen -G "$STORE" >/dev/null || { echo "no $STORE" >&2; exit 1; }
 PY=$REPO/.venv/bin/python L=$WF/pfam-anchor/lookup
 declare -A BUNDLE=([ERR2984773]=std [SRR12324253]=std [SRR12829160]=std [ERR2935805]=std
     [SRR23926920]=d6331 [SRR32629731]=d6331)
@@ -53,8 +52,15 @@ for s in $SAMPLES; do
         --alignments "${p}_pfam_alignments.parquet" --n "${N:-20000}" --seed "${SEED:-0}" --floor "${FLOOR:-0.4}" \
         --out "$o"
     # every protein the sample's reads were called to (mapref.py's reference), the truth's candidates
-    [[ -s $o/ref.faa ]] || $PY "$L/mapref.py" ref --reads "${p}_pfam_lookup.reads.parquet" --store $STORE \
-        --floor "${FLOOR:-0.4}" --out "$o/ref.faa" > "$o/ref.json"
+    m=../lookup-map/results/$s/ref.faa
+    if [[ ! -s $o/ref.faa && -s $m ]]; then
+        cp "$m" "$o/ref.faa"  # not a link: DIAMOND's container binds results/ only
+    elif [[ ! -s $o/ref.faa ]]; then
+        STORE=${STORE:-../release-tiers/results-standard/members.bucket*.parquet}
+        compgen -G "$STORE" >/dev/null || { echo "no $m (lookup-map/refs.sh) and no $STORE" >&2; exit 1; }
+        $PY "$L/mapref.py" ref --reads "${p}_pfam_lookup.reads.parquet" --store $STORE \
+            --floor "${FLOOR:-0.4}" --out "$o/ref.faa" > "$o/ref.json"
+    fi
     # reads -> genes: no masking, as a read is a short window of a gene
     [[ -s $o/A.tsv ]] || d blastp --db "$out/genes/$b.dmnd" --query "$out/$s.reads.faa" --threads "$t" \
         --sensitive --masking 0 --max-target-seqs 25 "${FMT[@]}" bitscore --out "$O/A.tsv"

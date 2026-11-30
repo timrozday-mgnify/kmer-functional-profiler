@@ -13,7 +13,9 @@
 #   READS=../lookup-profile/results/ERR10889147_pfam_lookup.reads.parquet RUN=ERR10889147 sbatch run.sh
 #   READS     a sample's lookup calls (lookup-profile's, or the raw-reads pipeline's PFAM_LOOKUP)
 #   RUN       the sample's ENA run: its first PAIRS read pairs are the queries (the lookup's reads, by name)
-#   PAIRS=2000000  STORE='../release-tiers/results-standard/members.bucket*.parquet'  FLOOR=0.4
+#   PAIRS=2000000  FLOOR=0.4
+#   STORE='../release-tiers/results-standard/members.bucket*.parquet'  only if results/<RUN>/ref.faa is not there;
+#             refs.sh writes it from the MGnify release itself, every sample's in one scan (no kfp index needed)
 #   DIAMOND_ARGS='--sensitive -F 15 --top 10'   (the pileup workflow's)
 # Read, in results/<RUN>/:
 #   ref.json             proteins called, written (fewer: not in the store), residues
@@ -24,13 +26,15 @@
 #   diamond.time         DIAMOND's /usr/bin/time -v, both mates (CPU-s, peak RSS)
 source ../common.sh
 : "${READS:?a sample's *_pfam_lookup.reads.parquet}" "${RUN:?the sample's ENA run}"
-STORE=${STORE:-../release-tiers/results-standard/members.bucket*.parquet}
-compgen -G "$STORE" >/dev/null || { echo "no $STORE" >&2; exit 1; }
 PY=$REPO/.venv/bin/python MAPREF=$WF/pfam-anchor/lookup/mapref.py
 out=results/$RUN && mkdir -p "$out"
 fetch_pairs "$out/reads" "${PAIRS:-2000000}" "$RUN"
-[[ -s $out/ref.faa ]] || $PY "$MAPREF" ref --reads "$READS" --store $STORE --floor "${FLOOR:-0.4}" \
-    --out "$out/ref.faa" > "$out/ref.json"
+if [[ ! -s $out/ref.faa ]]; then
+    STORE=${STORE:-../release-tiers/results-standard/members.bucket*.parquet}
+    compgen -G "$STORE" >/dev/null || { echo "no $out/ref.faa (refs.sh) and no $STORE" >&2; exit 1; }
+    $PY "$MAPREF" ref --reads "$READS" --store $STORE --floor "${FLOOR:-0.4}" \
+        --out "$out/ref.faa" > "$out/ref.json"
+fi
 cat "$out/ref.json"
 sif=$(realpath ../images)/diamond-2.2.8.sif
 [[ -s $sif ]] || singularity pull "$sif" docker://quay.io/biocontainers/diamond:2.2.8--he361c42_0
