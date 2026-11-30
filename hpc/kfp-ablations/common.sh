@@ -27,14 +27,39 @@ fmh() {
 # fetch_reads RUN: an ENA run's two FASTQ files into ../reads/ (md5-checked, once, shared by
 # every run directory); prints nothing. fetch_pairs OUT PAIRS RUN...: the first PAIRS read
 # pairs of those runs, in order, as OUT_1.fastq.gz and OUT_2.fastq.gz (once).
+# fetch URL CURL-ARGS...: curl until it works. curl's own --retry skips a 403, which ENA returns when many jobs
+# download at once, so every error is retried here, waiting 1, 2, 4 ... 30 minutes plus up to 2 minutes at
+# random, so jobs that failed together don't come back together. About 2.5 hours in all, then it gives up.
+fetch() {
+    local url=$1 i w
+    shift
+    for i in 1 2 3 4 5 6 7 8; do
+        curl -fsSL "$@" "$url" && return 0
+        w=$((60 * 2 ** (i - 1))) && ((w > 1800)) && w=1800
+        w=$((w + RANDOM % 120))
+        echo "$(date +%T) download failed (try $i of 8), again in ${w}s: $url" >&2
+        sleep "$w"
+    done
+    return 1
+}
 fetch_reads() {
-    local run=$1 urls md5s
+    local run=$1 report urls md5s f i
     [[ -f ../reads/$run.ok ]] && return
     mkdir -p ../reads
-    read -r _ urls md5s < <(curl -fsS --retry 5 \
-        "https://www.ebi.ac.uk/ena/portal/api/filereport?accession=$run&result=read_run&fields=fastq_ftp,fastq_md5&format=tsv" | tail -n 1)
-    (cd ../reads && for url in ${urls//;/ }; do curl -fsSL --retry 5 -C - -O "https://$url"; done &&
-        paste -d ' ' <(tr ';' '\n' <<< "$md5s") <(tr ';' '\n' <<< "$urls" | xargs -n 1 basename | sed 's/^/ /') | md5sum -c -)
+    report=$(fetch "https://www.ebi.ac.uk/ena/portal/api/filereport?accession=$run&result=read_run&fields=fastq_ftp,fastq_md5&format=tsv") ||
+        { echo "$run: no file report from ENA" >&2; return 1; }
+    read -r _ urls md5s <<< "$(tail -n 1 <<< "$report")"
+    [[ -n $urls ]] || { echo "$run: no FASTQ at ENA" >&2; return 1; }
+    IFS=';' read -r -a urls <<< "$urls"
+    IFS=';' read -r -a md5s <<< "$md5s"
+    for i in "${!urls[@]}"; do
+        f=../reads/$(basename "${urls[i]}")
+        # a file from an earlier, interrupted job: kept if whole, resumed (-C -) if not
+        [[ -s $f ]] && [[ $(md5sum < "$f" | cut -d ' ' -f 1) == "${md5s[i]}" ]] && continue
+        (cd ../reads && fetch "https://${urls[i]}" -C - -O) || return 1
+        [[ $(md5sum < "$f" | cut -d ' ' -f 1) == "${md5s[i]}" ]] ||
+            { echo "$f: md5 is not ENA's, removed" >&2; rm -f "$f"; return 1; }
+    done
     touch ../reads/$run.ok
 }
 fetch_pairs() {
