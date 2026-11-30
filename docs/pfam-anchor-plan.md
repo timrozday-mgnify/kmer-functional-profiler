@@ -972,4 +972,4 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
 
   `PFAM_LOOKUP_MERGE` takes 2–42 s. The CPU saving is smaller than the slice's banded-row saving suggested, so
   something else now dominates; the stage timers in each task's `.command.err` say what (not copied yet). The
-  parts. request came down from 64 GB to 32 GB (raw-reads pipeline, the same day).
+  parts' request came down from 64 GB to 32 GB (raw-reads pipeline, the same day).
