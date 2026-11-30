@@ -37,7 +37,8 @@ cd kfp-ablations/lookup-index && HMM=... sbatch run.sh
 cd kfp-ablations/lookup-profile && HMM=... PARQUETS='...' ./run.sh
 # the lookup's calls on the Zymo mocks against the reads' source genes (B9's refs); its header says what it reads:
 cd kfp-ablations/lookup-zymo && RESULTS=... REFS=... sbatch run.sh
-# its recall and precision against each Zymo gene's closest MGnify protein (whole gene domains looked up as truth):
+# its recall and precision against each Zymo gene's closest MGnify protein (whole gene domains looked up as truth,
+# an array of parts; this job submits it and the score job):
 cd kfp-ablations/lookup-truth && RESULTS=... KFPFAM_SIF=... sbatch run.sh
 # MGnify90 residue scan on one very large family (workflows/pfam-anchor/lookup/REPORT.md), any time; its header says what it reads:
 cd kfp-ablations/pfam-anchor-large && FAMILY=5 PARQUETS='...' PFAM=... ./run.sh submit
