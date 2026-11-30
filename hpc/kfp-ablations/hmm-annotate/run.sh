@@ -68,6 +68,7 @@
 #   disk            domains about 64 bytes a row (laptop), so some 250 GB for Pfam over every protein
 #                   at 38.2's hits, more at 39.0;
 #                   work/ about 1.1 TB of FASTA, deletable when the run has finished
+# Task resources (FASTA's memory, ...): hmm-annotate.config, or CONFIG=<file>
 # Re-submitting resumes.
 source ../common.sh
 SIF=${SIF:-$(sif kfpfam-filter)}
@@ -143,7 +144,7 @@ if [[ -n $filter ]]; then
     if [[ $min_cluster != 1 ]]; then engine+=-min$min_cluster; fi
 fi
 if [[ $profile == true ]]; then args+=(--profile true); engine=profile-$engine; fi
-nextflow run "$WF/hmm-annotate" -c ../site.config \
+nextflow run "$WF/hmm-annotate" -c ../site.config -c "${CONFIG:-hmm-annotate.config}" \
     ${RELEASE:+--release "$RELEASE"} --kfpfam_sif "$(realpath "$SIF")" "${args[@]}" \
     --targets "$targets" --sample "$sample" --check_sample "$check" \
     --outdir "results-$name-$engine-$sample" -resume
