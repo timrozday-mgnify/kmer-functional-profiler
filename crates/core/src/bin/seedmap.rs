@@ -229,6 +229,9 @@ fn read_faa(path: &str) -> Reference {
     r
 }
 
+/// A mate's six frames and its candidates.
+type Seeded = ([Vec<u8>; 6], Vec<(u8, u32)>);
+
 /// Candidates of one mate: (frame, protein), most seeded first.
 fn candidates(
     frames: &[Vec<u8>; 6],
@@ -361,7 +364,7 @@ fn main() {
             // seeds and candidates, each thread a share of the batch
             let ts = Instant::now();
             let per = batch.len().div_ceil(threads);
-            let parts: Vec<Vec<([Vec<u8>; 6], Vec<(u8, u32)>)>> = std::thread::scope(|s| {
+            let parts: Vec<Vec<Seeded>> = std::thread::scope(|s| {
                 let hs: Vec<_> = batch
                     .chunks(per)
                     .map(|ch| {
