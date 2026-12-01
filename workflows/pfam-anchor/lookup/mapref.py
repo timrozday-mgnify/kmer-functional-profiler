@@ -7,6 +7,9 @@
                     --out-dir DIR [--floor 0.4]
   mapref.py measure --reads S_pfam_lookup.reads.parquet --ref ref.faa
                     --diamond r1.tsv r2.tsv --out PREFIX
+  mapref.py gather  --reads S_pfam_lookup.reads.parquet --ref ref.faa
+                    --diamond r1.tsv r2.tsv --out PREFIX
+  mapref.py compare --diamond r1.tsv r2.tsv --other s.r1.tsv s.r2.tsv --name NAME --out PREFIX
   mapref.py check   the self-check
 
 ref: the representative of every cluster a read was called to (its best call at or over --floor,
@@ -20,6 +23,18 @@ writes PREFIX.summary.json (reference size, mates and pairs aligned, a pair's lo
 against its mates' best hits) and PREFIX.identity.tsv (each mate's best line, by identity bin,
 whether the pair has a lookup call, and which seed shapes have a hit in the alignment's runs of
 identities: the real counterpart of the plan's iid table).
+
+gather reads every DIAMOND line of each mate (--top 10: every hit within 10% of its best bit
+score) and shares each mate between its hits by an EM over the reference's proteins, a hit's
+likelihood 2^(its bit score - the mate's best). PREFIX.gather.json: reference proteins that are
+some mate's best hit (>= 1, >= 10 mates) and that keep >= 1, >= 10 mates' weight after the EM,
+and the mates of pairs the lookup called against the rest, with the EM's weight on the pair's
+own lookup protein. Mates are counted apart: a pair is two.
+
+compare: another mapper's lines (seedmap's, the same columns) against DIAMOND's on the same
+reads, a mate as its file and name. PREFIX.compare.json: mates each aligns, the share of
+DIAMOND's mates the other aligns, and of those whose best protein (DIAMOND's top line) is among
+the other's hits, and the other's mates DIAMOND does not align.
 """
 
 import argparse
@@ -28,6 +43,7 @@ import re
 import sys
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 
 from kmer_functional_profiler.store import read_units
@@ -240,6 +256,127 @@ def measure(a: argparse.Namespace) -> None:
     print(json.dumps(summary, indent=1))
 
 
+def em(mate: np.ndarray, prot: np.ndarray, w: np.ndarray, rounds: int = 500) -> np.ndarray:
+    """Each line's share of its mate (lines grouped by mate, 0..M-1; proteins 0..P-1): the mate's
+    likelihoods w times the proteins' abundances, abundances re-fitted until no protein moves by
+    more than 1e-6 of a mate."""
+    m, p = mate.max() + 1, prot.max() + 1
+    theta = np.full(p, 1.0 / p)
+    for _ in range(rounds):
+        x = theta[prot] * w
+        r = x / np.bincount(mate, x, m)[mate]
+        new = np.bincount(prot, r, p) / m
+        done = np.abs(new - theta).max() * m < 1e-6
+        theta = new
+        if done:
+            break
+    x = theta[prot] * w
+    return x / np.bincount(mate, x, m)[mate]
+
+
+def gather(a: argparse.Namespace) -> None:
+    c = called(a.reads, a.floor)
+    lookup = (
+        c.sort("score", descending=True)
+        .unique("pair", keep="first")
+        .select("pair", lookup="protein")
+    )
+    d = pl.concat(
+        [
+            pl.read_csv(
+                p,
+                separator="\t",
+                has_header=False,
+                new_columns=["qseqid", "sseqid", "bitscore"],
+                columns=[0, 1, 4],
+                schema_overrides={"sseqid": pl.Int64},
+            ).with_columns(mate=pl.lit(m, pl.Int8))
+            for m, p in enumerate(a.diamond, 1)
+        ]
+    )
+    # a mate's best line per protein; the mate as its name and file (the two files may share names)
+    d = d.group_by("mate", "qseqid", "sseqid").agg(pl.col("bitscore").max())
+    d = d.with_columns(
+        m=pl.struct("mate", "qseqid").rank("dense") - 1,
+        p=pl.col("sseqid").rank("dense") - 1,
+        w=(2.0 ** (pl.col("bitscore") - pl.col("bitscore").max().over("mate", "qseqid"))),
+    )
+    d = d.with_columns(share=pl.Series(em(d["m"].to_numpy(), d["p"].to_numpy(), d["w"].to_numpy())))
+    with open(a.ref) as f:
+        proteins = sum(line.startswith(">") for line in f)
+    best = (
+        d.sort("bitscore", "sseqid", descending=[True, False])
+        .unique("m", keep="first")
+        .group_by("sseqid")
+        .len()
+    )
+    weight = d.group_by("sseqid").agg(pl.col("share").sum())
+    d = d.with_columns(pair=pl.col("qseqid").map_elements(mate_id, return_dtype=pl.String)).join(
+        lookup, on="pair", how="left"
+    )
+    mates = d["m"].n_unique()
+    on_called = d.filter(pl.col("lookup").is_not_null())
+    out = {
+        "reference_proteins": proteins,
+        "mates_aligned": mates,
+        "proteins_hit": weight.height,
+        "proteins_best_1": best.height,
+        "proteins_best_10": int((best["len"] >= 10).sum()),
+        "proteins_em_1": int((weight["share"] >= 1).sum()),
+        "proteins_em_10": int((weight["share"] >= 10).sum()),
+        "mates_of_called_pairs": on_called["m"].n_unique() / max(mates, 1),
+        # of those mates, the EM's weight on the pair's own lookup protein
+        "called_mates_em_on_lookup_protein": float(
+            on_called.filter(pl.col("sseqid") == pl.col("lookup"))["share"].sum()
+        )
+        / max(on_called["m"].n_unique(), 1),
+    }
+    for k in ("best_1", "best_10", "em_1", "em_10"):
+        out[f"share_{k}"] = out[f"proteins_{k}"] / max(proteins, 1)
+    Path(f"{a.out}.gather.json").write_text(json.dumps(out, indent=1) + "\n")
+    print(json.dumps(out, indent=1))
+
+
+def hits(paths: list[Path]) -> pl.DataFrame:
+    """Every line's mate (its file, 1-based, and name), protein and bit score."""
+    return pl.concat(
+        [
+            pl.read_csv(
+                p,
+                separator="\t",
+                has_header=False,
+                columns=[0, 1, 4],
+                new_columns=["qseqid", "sseqid", "bitscore"],
+                schema_overrides={"sseqid": pl.String},
+                raise_if_empty=False,
+            ).with_columns(mate=pl.lit(m, pl.Int8))
+            for m, p in enumerate(paths, 1)
+        ],
+        how="vertical_relaxed",
+    )
+
+
+def compare_lines(d: pl.DataFrame, o: pl.DataFrame) -> dict:
+    mate = ["mate", "qseqid"]
+    dm, om = d.select(mate).unique(), o.select(mate).unique()
+    top = d.sort("bitscore", descending=True).unique(mate, keep="first").select(*mate, "sseqid")
+    both = dm.join(om, on=mate, how="semi").height
+    same = top.join(o.select(*mate, "sseqid"), on=[*mate, "sseqid"], how="semi").height
+    return {
+        "diamond_mates": dm.height,
+        "other_mates": om.height,
+        "of_diamond_aligned": both / max(dm.height, 1),
+        "of_diamond_best_protein": same / max(dm.height, 1),
+        "other_only_mates": om.join(dm, on=mate, how="anti").height,
+    }
+
+
+def compare(a: argparse.Namespace) -> None:
+    out = {"name": a.name, **compare_lines(hits(a.diamond), hits(a.other))}
+    Path(f"{a.out}.compare.json").write_text(json.dumps(out, indent=1) + "\n")
+    print(json.dumps(out, indent=1))
+
+
 def check() -> None:
     assert mate_id("ERR1.5/1 x") == "ERR1.5" and mate_id("ERR1.5 merged") == "ERR1.5"
     assert mate_id("ERR1.5_2") == "ERR1.5"
@@ -248,6 +385,20 @@ def check() -> None:
     assert seeded(["1101111"], SHAPES["k4"]) and not seeded(["1110111"], SHAPES["k4"])
     g = SHAPES["golomb4_8"]
     assert seeded(["10110001"], g) and not seeded(["1011000"], g)
+    # mates 0-2 on protein 0 alone; mate 3 tied between 0 and 1: the EM gives it to 0
+    r = em(np.array([0, 1, 2, 3, 3]), np.array([0, 0, 0, 0, 1]), np.ones(5))
+    assert r[3] > 0.999 and r[4] < 0.001, r
+    # DIAMOND aligns a (best p1, also p2) and b; the other aligns a to p2 only, and c
+    d = pl.DataFrame(
+        {"qseqid": ["a", "a", "b"], "sseqid": ["p1", "p2", "p3"], "bitscore": [50.0, 46, 40]}
+    ).with_columns(mate=pl.lit(1, pl.Int8))
+    o = pl.DataFrame({"qseqid": ["a", "c"], "sseqid": ["p2", "p4"], "bitscore": [44.0, 40]})
+    c = compare_lines(d, o.with_columns(mate=pl.lit(1, pl.Int8)))
+    assert (c["of_diamond_aligned"], c["of_diamond_best_protein"], c["other_only_mates"]) == (
+        0.5,
+        0.0,
+        1,
+    ), c
     print("ok")
 
 
@@ -271,9 +422,21 @@ def main() -> None:
     m.add_argument("--diamond", type=Path, nargs="+", required=True)
     m.add_argument("--out", required=True)
     m.add_argument("--floor", type=float, default=0.4)
+    cm = sub.add_parser("compare")
+    cm.add_argument("--diamond", type=Path, nargs="+", required=True)
+    cm.add_argument("--other", type=Path, nargs="+", required=True)
+    cm.add_argument("--name", required=True)
+    cm.add_argument("--out", required=True)
+    g = sub.add_parser("gather")
+    g.add_argument("--reads", type=Path, required=True)
+    g.add_argument("--ref", type=Path, required=True)
+    g.add_argument("--diamond", type=Path, nargs="+", required=True)
+    g.add_argument("--out", required=True)
+    g.add_argument("--floor", type=float, default=0.4)
     sub.add_parser("check")
     a = p.parse_args()
-    {"ref": ref, "refs": refs, "measure": measure, "check": lambda _: check()}[a.cmd](a)
+    run = {"ref": ref, "refs": refs, "measure": measure, "gather": gather, "compare": compare}
+    run.get(a.cmd, lambda _: check())(a)
 
 
 if __name__ == "__main__":

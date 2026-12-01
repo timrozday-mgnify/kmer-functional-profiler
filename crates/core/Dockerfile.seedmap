@@ -1,0 +1,17 @@
+# seedmap (crates/core/src/bin/seedmap.rs) for hpc/kfp-ablations/lookup-map/seeds.sh. Built from the committed tree
+# (the repo root holds many GB of results, so the context is git's archive, not the directory):
+#
+#   git archive --format=tar HEAD Cargo.toml Cargo.lock crates |
+#       docker build --platform linux/amd64 -t kfp-seedmap -f crates/core/Dockerfile.seedmap -
+#   docker save kfp-seedmap:latest -o hpc/kfp-ablations/images/kfp-seedmap.tar
+#
+# x86-64-v3 (AVX2), as the lookup image.
+FROM rust:1.92-slim-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+ENV RUSTFLAGS="-C target-cpu=x86-64-v3"
+RUN cargo build --release -p kmer-functional-profiler-core --bin seedmap
+
+FROM debian:bookworm-slim
+COPY --from=build /src/target/release/seedmap /usr/local/bin/seedmap

@@ -893,8 +893,8 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
   Details: `workflows/pfam-anchor/lookup/REPORT.md`, "Query speed". Pending: margins on PF00005 (pfam-anchor-large), the
   rebuilt kfp-lookup image, and Codon's timings.
 - 2026-11-27: `bundle.py profile --part I/N` and `bundle.py merge`: a sample's lookup in runs of families of about equal alignments, merged into the same files as one run (byte-identical on the heldout bundle and the pipeline's fixture). The pipeline's `PFAM_LOOKUP` runs in parts of `pfam_lookup_chunk_size` (250 MB), `PFAM_LOOKUP_MERGE` publishes.
-- 2026-11-30: **Mapping, step 1 measured on Codon** (`lookup-map`, 7 of the 11 pfam-arms libraries at full depth; four
-  failed on ENA downloads before the retry fix, c1d025f). The reference is every protein the run-1 lookup called
+- 2026-11-30: **Mapping, step 1 measured on Codon** (`lookup-map`, the 11 pfam-arms libraries at full depth; four
+  failed on ENA downloads before the retry fix, c1d025f, and were run again on 2026-12-01). The reference is every protein the run-1 lookup called
   (`mapref.py refs`, from the release's `mgy_protein_sequences.parquet`, no kfp store); DIAMOND `blastx --sensitive
   -F 15 --top 10` on the first 2 M pairs; mates are those 4 M reads.
 
@@ -907,12 +907,18 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
   | ERR6785304 | bird gut | 1.64 M | 544 M | .81 | .77 | .16 | .05 | .01 | .44 | 1.47 | 15.8 GB | 108 |
   | ERR5866877 | soil | 3.00 M | 835 M | .68 | .43 | .33 | .20 | .05 | .52 | 2.02 | 15.8 GB | 81 |
   | ERR4334731 | freshwater | 3.92 M | 1,181 M | .54 | .28 | .41 | .25 | .06 | .59 | 1.75 | 14.9 GB | 110 |
+  | SRR12324253 | zymo | 229 k | 77 M | .89 | .94 | .05 | .01 | .00 | .32 | 0.60 | 7.4 GB | 31 |
+  | SRR12829160 | zymo | 307 k | 103 M | .83 | .88 | .09 | .02 | .00 | .46 | 0.57 | 8.4 GB | 23 |
+  | ERR5006025 | human gut | 283 k | 105 M | .92 | .91 | .06 | .02 | .01 | .24 | 1.11 | 15.8 GB | 47 |
+  | SRR12479991 | marine | 807 k | 233 M | .51 | .61 | .20 | .14 | .04 | .37 | 6.75 | 37.6 GB | 158 |
 
-  Seeded share of DIAMOND's mates (all bins): two 5-of-9 rulers .971–.999, contiguous k5 .934–.997, k6 .877–.995,
-  Golomb `10110001` .985–.999; the losses are all in the novel samples' 50–70% bins.
-  - **The reference recruits far more than the lookup calls.** 54–88% of mates align to the called proteins, against
-    16% of reads the lookup itself calls; of the pairs aligned, only 24–49% were called by the lookup.
-  - **DIAMOND is affordable as it stands.** 2–110 CPU-h a library at ≤ 16 GB, the same order as the lookup itself
+  Seeded share of DIAMOND's mates (all bins): two 5-of-9 rulers .971–.999, contiguous k5 .934–.998, k6 .877–.996,
+  Golomb `10110001` .985–.9995; the losses are all in the novel samples' 50–70% bins.
+  - **The reference recruits far more than the lookup calls.** 51–92% of mates align to the called proteins, against
+    16% of reads the lookup itself calls; of the pairs aligned, only 17–57% were called by the lookup.
+  - **DIAMOND is affordable as it stands.** 2–158 CPU-h a library, ≤ 16 GB but for marine (37.6 GB on one mate,
+    6.75 CPU-h a million pairs from a 233 M-residue reference, 4× freshwater's on a fifth of its residues: not
+    explained yet), the same order as the lookup itself
     (14–85 core-h a library in run 1). Option 3 has to beat this by several times to be worth its code.
   - **The reference is 40× the plan's guess in novel samples.** At 1.2 G residues a weight-5 shape gives about 27 k
     chance seeds per 33-residue read frame (the plan assumed 3×10⁷ residues), so option 3 needs weight 6 or more with a
@@ -920,7 +926,7 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
     (35–114 M residues) suit option 3 as planned.
   - **Mate first helps half the pairs.** For 20–81% of the called pairs' mates (median .52) the best hit is the lookup's
     own protein; ties across near-identical proteins make this an underestimate.
-  - Pending: the four failed libraries, `lookup-zymo`, and the choice in step 2.
+  - Pending: the choice in step 2.
 - 2026-11-30: **Lookup accuracy on the Zymo mocks** (`lookup-zymo`, run-1 calls, 20,000 reads a library, each read's
   best call; truth: the read's source gene by DIAMOND at ≥ 95% over ≥ 95% of its residues, then the proteins of the
   sample's called set that gene's whole protein scores best against).
@@ -980,3 +986,15 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
   59.7 GB in the group holding PF00005 alone (64 GB requested), 27.5 GB in the next; MEMBERSHIP 16 min, 23.8 GB; about
   2 TB read and written in the work directory. With the alignment step (hm-annotate release, 734 core-h used), about
   745 core-h a release. `bundle.py verify`: 3 files as built.
+- 2026-12-01: **Mapping, step 3 built far enough to time (option 3).** `crates/core/src/bin/seedmap.rs`: a spaced-seed
+  index over the sample's reference a shape at a time (positions by key, 4 bytes a window plus 4 × 20^weight), six
+  frames a read, a candidate where a frame's seeds lie on one diagonal of one protein a span apart or more (overlapping
+  windows are one match), the 64 most seeded candidates a mate to `seed_align` (k 3 chains), DIAMOND's lines at
+  E ≤ 0.001 within 10% of the mate's best (`--top 10`); keys with over 2,000 positions are not used. `mapref.py compare`
+  scores a mapper's lines against DIAMOND's; `lookup-map/seeds.sh` times each shape against `run.sh`'s DIAMOND on the
+  same 2 M pairs (`crates/core/Dockerfile.seedmap`), and `lookup-map/full.sh` times DIAMOND on whole libraries.
+  Laptop check (4 threads; 20,000 real proteins, 5.0 M residues; 90,800 simulated pairs from copies at 95, 80 and
+  65% identity, back-translated): every shape finds every 95% mate; at 80% / 65% the source protein is a hit for
+  Golomb 1.0 / .96 (31 CPU-s, the weight-4 keys' many positions), the two rulers 1.0 / .92 (9 CPU-s), k5 .99 / .75
+  (5 CPU-s), k6 .94 / .46 (4 CPU-s). Index 20–276 MB; k6's is mostly its 20^6 key table. DIAMOND was not run here
+  (Colima down): Codon compares. Expect weight 4 to be masked whole at 1 G residues (~7,000 positions a key).

@@ -11,7 +11,7 @@ relative, for this layout:
     kfp-ablations/                               this directory
         site.config  common.sh                   shared by every run
         fmh-benchmark-data/                      shared storeDir, created by 00-dbs
-        images/                                  kfpfam-filter.tar and kfp-lookup.tar, copied from where Docker is (not in git)
+        images/                                  kfpfam-filter.tar, kfp-lookup.tar and kfp-seedmap.tar, copied from where Docker is (not in git)
         <run>/run.sh                             results/, work/ and the head job's log land here
 ```
 
@@ -37,6 +37,12 @@ cd kfp-ablations/lookup-index && HMM=... sbatch run.sh
 cd kfp-ablations/lookup-profile && HMM=... PARQUETS='...' ./run.sh
 # the lookup's calls on the Zymo mocks against the reads' source genes (B9's refs); its header says what it reads:
 cd kfp-ablations/lookup-zymo && RESULTS=... REFS=... sbatch run.sh
+# lookup-map's DIAMOND hits gathered by an EM over the reference (each protein confirmed by its reads?):
+cd kfp-ablations/lookup-map && RESULTS=... sbatch gather.sh
+# DIAMOND measured on every pair of each library (run.sh times the first 2 M): one job a library, its header has the loop
+cd kfp-ablations/lookup-map && RUN=... sbatch full.sh
+# option 3 (crates/core's seedmap: spaced-seed index, two-seed filter, seed_align) timed per shape against DIAMOND:
+cd kfp-ablations/lookup-map && RUN=... sbatch seeds.sh
 # its recall and precision against each Zymo gene's closest MGnify protein (whole gene domains looked up as truth,
 # an array of parts; this job submits it and the score job):
 cd kfp-ablations/lookup-truth && RESULTS=... KFPFAM_SIF=... sbatch run.sh
