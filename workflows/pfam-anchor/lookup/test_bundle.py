@@ -390,6 +390,29 @@ with tempfile.TemporaryDirectory() as tmp:
         return out
 
     assert blocks(d / "whole") == blocks(d / "joined") and len(blocks(d / "joined")) == 2
+    # a subset: PF00012's block as it was, its labels and model only, the same call
+    (d / "fams.txt").write_text("PF00012\n99\n")
+    run(
+        "subset",
+        "--bundle",
+        d / "joined",
+        "--families",
+        d / "fams.txt",
+        "--out",
+        d / "sub",
+        says="1 of 2 families",
+    )
+    run("verify", d / "sub", says="as built")
+    assert blocks(d / "sub") == {12: blocks(d / "joined")[12]}
+    assert all(x.startswith("12\t") for x in (d / "sub/labels.ko.tsv").read_text().splitlines())
+    assert "PF00011" not in (d / "sub/hmm/Pfam-A.hmm").read_text()
+    mx12 = pl.read_parquet(d / "mx.parquet").with_columns(pfam=pl.lit("PF00012"))
+    mx12.write_parquet(d / "mx12.parquet")
+    for b in ("joined", "sub"):
+        run("profile", "--bundle", d / b, "--parquet", d / "mx12.parquet", "--out", d / f"s_{b}")
+    assert pl.read_parquet(d / "s_sub.reads.parquet").equals(
+        pl.read_parquet(d / "s_joined.reads.parquet")
+    )
     labels = (d / "whole/labels.ko.tsv").read_text()
     assert labels == (d / "joined/labels.ko.tsv").read_text() and labels.count("K00102") == 2
     # past the limit a family keeps its commonest labels

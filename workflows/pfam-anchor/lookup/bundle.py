@@ -4,6 +4,7 @@
                     [--label ko=KO.tsv ...] [--collapse 0.7 | --clusters C.parquet --collapse 0]
                     [--kfpfam-index X.tidx --kfpfam-prep DIR] [--mgnify 2026_07] [--pfam 37.4]
   bundle.py verify  DIR            every file's SHA-256
+  bundle.py subset  --bundle DIR --families F --out DIR2   some families as a bundle of their own
   bundle.py profile --bundle DIR --parquet SAMPLE_pfam_alignments.parquet... --out PREFIX
                     [--floor 0.4] [--hmm Pfam-A.hmm] [--k 2000] [--second 1000] [--margin 0]
                     [--part I/N]   only the I-th of N runs of families, for merge
@@ -419,6 +420,66 @@ def verify(a: argparse.Namespace) -> None:
     )
 
 
+def subset(a: argparse.Namespace) -> None:
+    """Some families of a bundle as a bundle of their own: their blocks of rows.bin as they are,
+    families.tsv's offsets shifted, their labels and models. Queries of those families give the
+    same calls as on the whole bundle; kfpfam's files are left out."""
+    m = manifest_of(a.bundle)
+    keep = {int(x.removeprefix("PF")) for x in a.families.read_text().split()}
+    empty(a.out)
+    lines = [x.split("\t") for x in (a.bundle / "families.tsv").read_text().splitlines()]
+    got = [c for c in lines if int(c[0]) in keep]
+    with (
+        open(a.bundle / "rows.bin", "rb") as src,
+        open(a.out / "rows.bin", "wb") as dst,
+        open(a.out / "families.tsv", "w") as tsv,
+    ):
+        for c in got:
+            src.seek(int(c[4]))
+            c[4], n = str(dst.tell()), int(c[5])
+            while n:
+                b = src.read(min(n, 1 << 24))
+                if not b:
+                    sys.exit(f"{a.bundle}/rows.bin is shorter than families.tsv says")
+                dst.write(b)
+                n -= len(b)
+            tsv.write("\t".join(c) + "\n")
+    for s in m["schemes"]:
+        with open(a.bundle / f"labels.{s}.tsv") as f, open(a.out / f"labels.{s}.tsv", "w") as o:
+            o.writelines(x for x in f if int(x.split("\t", 1)[0]) in keep)
+    (a.out / "hmm").mkdir()
+    with open(a.bundle / "hmm/Pfam-A.hmm") as f, open(a.out / "hmm/Pfam-A.hmm", "w") as o:
+        rec, acc = [], None
+        for line in f:
+            rec.append(line)
+            if line.startswith("ACC"):
+                acc = int(line.split()[1][2:].partition(".")[0])
+            elif line.startswith("//"):
+                if acc in keep:
+                    o.writelines(rec)
+                rec, acc = [], None
+    col = lambda i: sum(int(c[i]) for c in got)  # noqa: E731
+    files = {
+        str(f.relative_to(a.out)): {"bytes": f.stat().st_size, "sha256": sha(f)}
+        for f in sorted(a.out.rglob("*"))
+        if f.is_file()
+    }
+    m |= {
+        "families": len(got),
+        "rows": col(2),
+        "rows_before_collapse": col(3),
+        "member_rows": col(6),
+        "member_rows_unreached": col(7),
+        "files": files,
+        "subset_of": {"bundle": str(a.bundle.resolve()), "families": len(lines)},
+    }
+    (a.out / "manifest.json").write_text(json.dumps(m, indent=1))
+    print(
+        f"{len(got)} of {len(keep)} families asked for ({len(keep) - len(got)} have no rows), "
+        f"{files['rows.bin']['bytes'] / 1e9:.2f} GB of rows"
+    )
+
+
 def profile(a: argparse.Namespace) -> None:
     m = manifest_of(a.bundle)
     if a.hmm and sha(a.hmm) != m["files"]["hmm/Pfam-A.hmm"]["sha256"]:
@@ -624,6 +685,11 @@ def main() -> None:
     v = sub.add_parser("verify")
     v.set_defaults(run=verify)
     v.add_argument("bundle", type=Path)
+    ss = sub.add_parser("subset")
+    ss.set_defaults(run=subset)
+    ss.add_argument("--bundle", type=Path, required=True)
+    ss.add_argument("--families", type=Path, required=True, help="accessions, PF00005 or 5")
+    ss.add_argument("--out", type=Path, required=True)
     q = sub.add_parser("profile")
     q.set_defaults(run=profile)
     q.add_argument("--bundle", type=Path, required=True)
