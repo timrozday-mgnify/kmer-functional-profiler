@@ -63,6 +63,7 @@ process SEARCH {
     path index
     path thresholds
     path code
+    val settings  // engine, filter and HMMER params, as the hash leaves out params, so -resume reruns on a change
 
     output:
     tuple val(chunk), path(faa), path("chunk${chunk}.domains.parquet"), emit: domains, optional: true
@@ -173,6 +174,7 @@ process PROFILE {
     path index
     path thresholds
     path code
+    val settings  // engine, filter and HMMER params, as the hash leaves out params, so -resume reruns on a change
 
     output:
     path "chunk${chunk}.proteins.parquet", emit: proteins
@@ -281,6 +283,7 @@ process MEMBER_SEARCH {
     path index
     path thresholds
     path code
+    val settings  // engine, filter and HMMER params, as the hash leaves out params, so -resume reruns on a change
 
     output:
     tuple val(chunk), path(faa), path("chunk${chunk}.domains.parquet"), emit: domains, optional: true
@@ -438,6 +441,8 @@ workflow {
     def annotate = file("${projectDir}/annotate.py", checkIfExists: true)
     def tables = file("${projectDir}/tables.py", checkIfExists: true)
     def seeds = file("${projectDir}/seeds.py", checkIfExists: true)
+    // params read in helper functions are not in a task's hash (Nextflow 25.10 resumed a --kfpfam_band change): an input is, as are params the script reads itself (engine, member_filter)
+    def settings = [params.engine, params.member_filter, params.kfpfam_modes[params.kfpfam_mode], params.kfpfam_band, params.kfpfam_diagonals, params.kfpfam_block, params.forward_slack].join(' ')
     PREP(file(params.hmm, checkIfExists: true), table, [annotate, tables, seeds])
     if (flag(params.profile)) {
         // a run of its own: both tools on the sample's proteins (or --faa's sequences), timed per protein, and nothing else
@@ -451,7 +456,7 @@ workflow {
             ch_faa = FASTA.out
         }
         def profiling = [annotate, file("${projectDir}/profile.py", checkIfExists: true)]
-        PROFILE(ch_faa, PREP.out.hmm, PREP.out.prep, PREP.out.index, PREP.out.thresholds, profiling)
+        PROFILE(ch_faa, PREP.out.hmm, PREP.out.prep, PREP.out.index, PREP.out.thresholds, profiling, settings)
         PROFILE_SUMMARY(PROFILE.out.proteins.collect(), PROFILE.out.pairs.collect(), PROFILE.out.run.collect(),
             file("${projectDir}/profile_plot.py", checkIfExists: true))
     } else {
@@ -470,7 +475,7 @@ workflow {
             ch_search = FASTA.out.map { arm, chunk, faa, counts -> [chunk, arm, faa, counts] }.join(RELEASE_SEED.out)
                 .map { chunk, arm, faa, counts, found -> [arm, chunk, faa, counts, found] }
         }
-        SEARCH(ch_search, PREP.out.hmm, PREP.out.prep, PREP.out.index, PREP.out.thresholds, annotate)
+        SEARCH(ch_search, PREP.out.hmm, PREP.out.prep, PREP.out.index, PREP.out.thresholds, annotate, settings)
         def ch_stats = SEARCH.out.stats
         def ch_check = SEARCH.out.domains.map { chunk, faa, domains -> ['check', chunk, faa, domains, params.sample] }
         if (flag(params.members)) {
@@ -496,7 +501,7 @@ workflow {
                 NAIL_MEMBERS(MEMBER_FASTA.out.map { chunk, faa, _counts, _pairs -> [chunk, faa] }, PREP.out.hmm)
                 ch_members = MEMBER_FASTA.out.join(NAIL_MEMBERS.out.seeds)
             }
-            MEMBER_SEARCH(ch_members, PREP.out.hmm, PREP.out.prep, PREP.out.index, PREP.out.thresholds, annotate)
+            MEMBER_SEARCH(ch_members, PREP.out.hmm, PREP.out.prep, PREP.out.index, PREP.out.thresholds, annotate, settings)
             ch_stats = ch_stats.mix(MEMBER_SEARCH.out.stats)
             ch_check = ch_check.mix(MEMBER_SEARCH.out.domains.map { chunk, faa, domains -> ['check.members', chunk, faa, domains, 1] })
         }
