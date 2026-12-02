@@ -9,10 +9,19 @@
 //! sorted array of positions by key. Each read is translated in six frames; a frame's seeds that
 //! fall on one diagonal of one protein at read positions a shape's span apart or more make a
 //! candidate (the two-seed filter), and each candidate goes to `seed_align` (contiguous k-mer chains, fill,
-//! X-drop). Writes OUT_PREFIX.rN.tsv for the Nth reads file, DIAMOND's
-//! `qseqid sseqid pident length bitscore btop`, every hit with E <= 0.001 within 10% of the
-//! mate's best bit score (`--top 10`), and OUT_PREFIX.json: index build seconds and bytes,
-//! keys masked, mates, mates aligned, candidates and seconds a stage.
+//! X-drop). Writes OUT_PREFIX.rN.tsv for the Nth reads file, `kfp-pileup call`'s DIAMOND
+//! columns `qseqid sseqid bitscore qstart qend sstart send qframe btop` then `pident length`,
+//! every hit with E <= 0.001 within 10% of the mate's best bit score (`--top 10`), and
+//! OUT_PREFIX.json: index build seconds and bytes, keys masked, mates, mates aligned,
+//! candidates and seconds a stage.
+//!
+//!   seedmap REF.faa pairs=PAIRS.tsv OUT_PREFIX READS_1.fastq.gz [READS_2.fastq.gz ...]
+//!
+//! The targeted mapper (kap map, docs/pfam-anchor-plan.md): no index and no search. PAIRS.tsv
+//! gives a pair id's targets (`pair \t protein,protein,...`, as `mapref.py targets` writes
+//! from the lookup's calls); both mates of the pair go to `seed_align` against each, in all six
+//! frames, and are written as above. Mates whose pair has no line, or that align to none of its
+//! targets, go to OUT_PREFIX.rest.rN.fastq, for DIAMOND.
 //!
 //! Environment: RAYON_NUM_THREADS (default every CPU; seed_align reads it too), MAXOCC (a key with more positions is not used,
 //! default 2000), MAXCAND (candidates a mate, the most seeded first, default 64), CHAIN_K
@@ -23,7 +32,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::time::Instant;
 
-use kmer_functional_profiler_core::{GeneticCode, SeedParams, seed_align, six_frames};
+use kmer_functional_profiler_core::{
+    GeneticCode, SeedAlignment, SeedParams, seed_align, six_frames,
+};
 use needletail::parse_fastx_file;
 
 const AA: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
@@ -296,6 +307,57 @@ fn btop_stats(b: &str) -> (usize, usize) {
     (id + num, cols + num)
 }
 
+/// A read's pair id: its name less any /1, /2, _1 or _2 (as mapref.py's `mate_id`).
+fn mate_id(name: &str) -> &str {
+    match name.len().checked_sub(2).map(|i| &name[i..]) {
+        Some("/1" | "/2" | "_1" | "_2") => &name[..name.len() - 2],
+        _ => name,
+    }
+}
+
+/// PAIRS.tsv, `pair id \t protein,protein,...`: each pair's targets as reference indices
+/// (proteins not in the reference skipped).
+fn read_pairs(path: &str, r: &Reference) -> HashMap<String, Vec<u32>> {
+    let ix: HashMap<&str, u32> = r
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i as u32))
+        .collect();
+    let mut out: HashMap<String, Vec<u32>> = HashMap::new();
+    for line in BufReader::new(File::open(path).expect("PAIRS.tsv")).lines() {
+        let line = line.unwrap();
+        let Some((key, prots)) = line.split_once('\t') else {
+            continue;
+        };
+        let v = out.entry(key.to_owned()).or_default();
+        v.extend(prots.split(',').filter_map(|p| ix.get(p.trim()).copied()));
+        v.sort_unstable();
+        v.dedup();
+    }
+    out
+}
+
+/// DIAMOND blastx's qstart, qend (1-based on the read; a reverse frame's start is the higher
+/// coordinate) and qframe of residues `qs..qe` of frame `f` (six_frames' numbering) of a read of
+/// `len` bases.
+fn nt_coords(f: u8, qs: u32, qe: u32, len: usize) -> (i64, i64, i64) {
+    let (g, qs, qe, l) = (i64::from(f % 3), i64::from(qs), i64::from(qe), len as i64);
+    if f < 3 {
+        (g + 3 * qs + 1, g + 3 * qe, g + 1)
+    } else {
+        (l - g - 3 * qs, l - g - 3 * qe + 1, -(g + 1))
+    }
+}
+
+fn fastq(w: &mut impl Write, name: &str, seq: &[u8], qual: &[u8]) {
+    w.write_all(format!("@{name}\n").as_bytes()).unwrap();
+    w.write_all(seq).unwrap();
+    w.write_all(b"\n+\n").unwrap();
+    w.write_all(qual).unwrap();
+    w.write_all(b"\n").unwrap();
+}
+
 fn env(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -307,7 +369,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     assert!(
         a.len() >= 5,
-        "seedmap REF.faa SHAPES OUT_PREFIX READS_1.fastq.gz [READS_2 ...]"
+        "seedmap REF.faa SHAPES|pairs=PAIRS.tsv OUT_PREFIX READS_1.fastq.gz [READS_2 ...]"
     );
     let threads = env(
         "RAYON_NUM_THREADS",
@@ -322,12 +384,16 @@ fn main() {
     let (c, m) = (codes(), matrix());
     let t0 = Instant::now();
     let r = read_faa(&a[1]);
+    let pairs = a[2].strip_prefix("pairs=").map(|p| read_pairs(p, &r));
     let t_ref = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
-    let ix: Vec<Index> = a[2]
-        .split(',')
-        .map(|s| Index::build(s, &r.seq, &r.bounds, &c))
-        .collect();
+    let ix: Vec<Index> = match pairs {
+        Some(_) => vec![],
+        None => a[2]
+            .split(',')
+            .map(|s| Index::build(s, &r.seq, &r.bounds, &c))
+            .collect(),
+    };
     let t_index = t1.elapsed().as_secs_f64();
     let masked: usize = ix
         .iter()
@@ -340,13 +406,17 @@ fn main() {
         .sum();
     let targets: Vec<&[u8]> = r.bounds.windows(2).map(|w| &r.seq[w[0]..w[1]]).collect();
     let n_residues = r.seq.len() as f64;
-    let (mut mates, mut aligned, mut cands, mut lines) = (0usize, 0usize, 0usize, 0usize);
+    let (mut mates, mut aligned, mut cands, mut lines, mut rest) = (0usize, 0, 0, 0, 0);
     let (mut t_seed, mut t_align) = (0.0, 0.0);
     for (fi, path) in a[4..].iter().enumerate() {
         let mut out = BufWriter::new(File::create(format!("{}.r{}.tsv", a[3], fi + 1)).unwrap());
+        // pairs mode: the mates whose pair has no targets, or no hit among them, for the next mapper
+        let mut rest_out = pairs.as_ref().map(|_| {
+            BufWriter::new(File::create(format!("{}.rest.r{}.fastq", a[3], fi + 1)).unwrap())
+        });
         let mut reader = parse_fastx_file(path).expect("a FASTQ");
         loop {
-            let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(100_000);
+            let mut batch: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::with_capacity(100_000);
             while batch.len() < 100_000 {
                 let Some(rec) = reader.next() else { break };
                 let rec = rec.expect("a FASTQ record");
@@ -355,7 +425,21 @@ fn main() {
                     .next()
                     .unwrap_or("")
                     .to_owned();
-                batch.push((name, rec.seq().into_owned()));
+                let qual = match &pairs {
+                    Some(_) => rec
+                        .qual()
+                        .map_or_else(|| vec![b'I'; rec.num_bases()], <[u8]>::to_vec),
+                    None => vec![],
+                };
+                if let (Some(p), Some(w)) = (&pairs, &mut rest_out) {
+                    if !p.contains_key(mate_id(&name)) {
+                        fastq(w, &name, &rec.seq(), &qual);
+                        rest += 1;
+                        mates += 1;
+                        continue;
+                    }
+                }
+                batch.push((name, rec.seq().into_owned(), qual));
             }
             if batch.is_empty() {
                 break;
@@ -368,13 +452,22 @@ fn main() {
                 let hs: Vec<_> = batch
                     .chunks(per)
                     .map(|ch| {
-                        let (ix, r, c) = (&ix, &r, &c);
+                        let (ix, r, c, pairs) = (&ix, &r, &c, &pairs);
                         s.spawn(move || {
                             let mut seeds = vec![];
                             ch.iter()
-                                .map(|(_, dna)| {
+                                .map(|(name, dna, _)| {
                                     let fr = six_frames(dna, GeneticCode::Bacterial);
-                                    let cs = candidates(&fr, ix, r, c, maxocc, maxcand, &mut seeds);
+                                    let cs = match pairs {
+                                        // every frame against each of the pair's targets
+                                        Some(p) => p[mate_id(name)]
+                                            .iter()
+                                            .flat_map(|&t| (0..6u8).map(move |f| (f, t)))
+                                            .collect(),
+                                        None => {
+                                            candidates(&fr, ix, r, c, maxocc, maxcand, &mut seeds)
+                                        }
+                                    };
                                     (fr, cs)
                                 })
                                 .collect()
@@ -408,7 +501,7 @@ fn main() {
             let qs: Vec<&[u8]> = queries.iter().map(Vec::as_slice).collect();
             let got = seed_align(&qs, &targets, &pq, &pt, &params, &m);
             // each mate's hits at E <= 0.001, within 10% of its best bit score
-            let mut best: HashMap<usize, Vec<(f64, u32, String)>> = HashMap::new();
+            let mut best: HashMap<usize, Vec<(f64, u32, u8, SeedAlignment)>> = HashMap::new();
             for (i, al) in got.into_iter().enumerate() {
                 let Some(al) = al else { continue };
                 let bits = (LAMBDA * al.raw as f64 - K.ln()) / std::f64::consts::LN_2;
@@ -416,11 +509,20 @@ fn main() {
                 if qlen * n_residues * (-bits * std::f64::consts::LN_2).exp() > 1e-3 {
                     continue;
                 }
+                let frame = (pq[i] % 6) as u8; // a mate's six frames are consecutive queries
                 best.entry(mate_of[i])
                     .or_default()
-                    .push((bits, pt[i], al.btop));
+                    .push((bits, pt[i], frame, al));
             }
             aligned += best.len();
+            if let Some(w) = &mut rest_out {
+                for (mi, (name, seq, qual)) in batch.iter().enumerate() {
+                    if !best.contains_key(&mi) {
+                        fastq(w, name, seq, qual);
+                        rest += 1;
+                    }
+                }
+            }
             let mut keys: Vec<usize> = best.keys().copied().collect();
             keys.sort_unstable();
             for mi in keys {
@@ -429,13 +531,19 @@ fn main() {
                 let mut seen = std::collections::HashSet::new();
                 hits.retain(|h| seen.insert(h.1)); // a protein once: its best frame
                 let top = hits[0].0 * 0.9;
-                for (bits, p, btop) in hits.into_iter().take_while(|h| h.0 >= top) {
-                    let (id, cols) = btop_stats(&btop);
+                for (bits, p, f, al) in hits.into_iter().take_while(|h| h.0 >= top) {
+                    let (id, cols) = btop_stats(&al.btop);
                     let pident = 100.0 * id as f64 / cols.max(1) as f64;
+                    let (qs, qe, qf) =
+                        nt_coords(f, al.query_start, al.query_end, batch[mi].1.len());
                     writeln!(
                         out,
-                        "{}\t{}\t{pident:.1}\t{cols}\t{bits:.1}\t{btop}",
-                        batch[mi].0, r.ids[p as usize]
+                        "{}\t{}\t{bits:.1}\t{qs}\t{qe}\t{}\t{}\t{qf}\t{}\t{pident:.1}\t{cols}",
+                        batch[mi].0,
+                        r.ids[p as usize],
+                        al.target_start + 1,
+                        al.target_end,
+                        al.btop
                     )
                     .unwrap();
                     lines += 1;
@@ -448,7 +556,7 @@ fn main() {
         "{{\"shapes\": \"{}\", \"proteins\": {}, \"residues\": {}, \"index_bytes\": {}, \"keys_masked\": {masked}, \
          \"maxocc\": {maxocc}, \"maxcand\": {maxcand}, \"mates\": {mates}, \"mates_aligned\": {aligned}, \
          \"candidates\": {cands}, \"lines\": {lines}, \"read_ref_s\": {t_ref:.1}, \"index_s\": {t_index:.1}, \
-         \"seed_s\": {t_seed:.1}, \"align_s\": {t_align:.1}, \"threads\": {threads}}}",
+         \"seed_s\": {t_seed:.1}, \"align_s\": {t_align:.1}, \"threads\": {threads}, \"mates_to_rest\": {rest}}}",
         a[2],
         r.ids.len(),
         r.seq.len(),
@@ -498,6 +606,38 @@ mod tests {
         // one 6-residue match is two overlapping 5-mer seeds: no candidate
         fr[2] = b"AAGHIKLMAA".to_vec();
         assert!(candidates(&fr, &ix, &r, &c, 2000, 64, &mut vec![]).is_empty());
+    }
+
+    #[test]
+    fn coordinates_are_diamonds() {
+        use kmer_functional_profiler_core::{reverse_complement, translate};
+        let dna = b"GATGGCCTGGAAACCCGGGTTTAAACAT"; // 28 bases
+        let fr = six_frames(dna, GeneticCode::Bacterial);
+        for f in 0..6u8 {
+            let n = fr[f as usize].len() as u32;
+            let (qs, qe, qf) = nt_coords(f, 1, n, dna.len());
+            // the bases DIAMOND's coordinates name translate to the frame's residues 1..n
+            let (lo, hi) = (qs.min(qe) as usize - 1, qs.max(qe) as usize);
+            let mut bases = dna[lo..hi].to_vec();
+            if qf < 0 {
+                let mut rc = vec![];
+                reverse_complement(&bases, &mut rc);
+                bases = rc;
+                assert!(qs > qe);
+            }
+            let mut aa = vec![];
+            translate(&bases, GeneticCode::Bacterial, &mut aa);
+            assert_eq!(aa, fr[f as usize][1..], "frame {f}");
+            assert_eq!(qf.unsigned_abs() as u8, f % 3 + 1);
+        }
+    }
+
+    #[test]
+    fn pair_ids() {
+        assert_eq!(mate_id("ERR1.5"), "ERR1.5");
+        assert_eq!(mate_id("ERR1.5_2"), "ERR1.5");
+        assert_eq!(mate_id("ERR1.5/1"), "ERR1.5");
+        assert_eq!(mate_id("x"), "x");
     }
 
     #[test]

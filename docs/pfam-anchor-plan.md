@@ -600,6 +600,11 @@ Added 2026-12-02 at the user's request. The pfam mode of `~/Documents/sequencing
 ### 8. Measurements to make first
 
 1. **False SNVs on the Zymo mocks.** Each Zymo species is one strain. Against the Zymo genomes' own proteins (lookup-truth's genes), nearly every SNV is false. Against MGnify representatives, true differences are fixed (frequency near 1), so variants at intermediate frequency are false. This sets the baseline false-SNV rate per identity floor (0.7, 0.8, 0.9, 0.95), with and without the EM and multiple mappings. Needs DIAMOND rerun with `call`'s columns on the first 2 M pairs (the lookup-map runs, about 0.2–0.6 CPU-h each).
+   - **Built (2026-12-02):** `workflows/pfam-anchor/lookup/snvfalse.py` and `hpc/kfp-ablations/zymo-snv/run.sh`.
+   - **Truth:** a residue piled at a reference column is real only where a Zymo gene aligned to that reference (DIAMOND blastp, ≥ 70% identity) carries it. The same rule covers both references, and strains or paralogs of the mock count as real.
+   - **Arms:** 4 identity floors × three weightings (best line with a fixed tie-break, every line by score, the EM). Results are binned by alternative frequency, plus `call`'s own thresholds (depth 3, frequency 0.2).
+   - **Simplified pileup:** no leave-one-column-out, and amino acids only (no nucleotide sites).
+   - **Checked:** a self-check and an end-to-end case on made-up lines only. Not run on Codon.
 2. **Recall of known strain variants.** `spike.py simulate` strains at 95–99%, compared with and without the EM, and best-hit versus multiple mappings.
 3. **Reach of widening.** The share of mates crossing 0.9 after LOOKUP_EXPAND or a second lookup pass, on soil and freshwater.
 4. **Two references against one.** Map one Zymo library to two references that pick different representatives of the same groups. Compare variants after the liftover (levels 2–3) with mapping to the union. This checks that the liftover reproduces the shared-reference result.
@@ -1213,3 +1218,24 @@ Added 2026-12-02 at the user's request. The pfam mode of `~/Documents/sequencing
     - for assigned reads, the share whose DIAMOND best hit is among the lookup's candidates and equivalents;
     - DIAMOND's CPU on assigned reads and called pairs' mates against the rest;
     - DIAMOND against class representatives against the full reported set: time, mates aligned, and best hits recovered after tier 2.
+- 2026-12-02: **kap map's targeted aligner and its Codon measurement, built** (user's request).
+  - **`seedmap REF.faa pairs=PAIRS.tsv OUT READS...`** (`crates/core/src/bin/seedmap.rs`): no index and no search. Both mates of each pair in PAIRS.tsv go to `seed_align` against that pair's targets, in all six frames.
+    - The E ≤ 0.001 and within-10% (`--top 10`) filters are the same as the seed mode's.
+    - Mates whose pair has no targets, or that align to none of them, go to `OUT.rest.rN.fastq` for DIAMOND.
+    - Both modes now write `kfp-pileup call`'s columns (`qseqid sseqid bitscore qstart qend sstart send qframe btop`, then `pident length`), with DIAMOND's blastx coordinates. A test checks them against translation in all six frames. This clears the "one blocker" for these runs.
+  - **`mapref.py`**:
+    - `targets`: every sample in one scan of the release. It writes `pairs.tsv` (each called pair's candidates and their equivalents), `reps.faa` and `full.faa`.
+    - `tier2`: tier 1's hits and their equivalents, as PAIRS.tsv.
+    - `covered`: the share of called mates, and of their pairs' other mates, whose best DIAMOND hit against `full.faa` is among the pair's targets.
+    - The line readers take both formats.
+  - **Scripts:** `lookup-map/targets.sh` then `lookup-map/targeted.sh`. Mappers, all timed:
+    - `diamond_full`, against the candidates and their equivalents;
+    - `diamond_reps`, against the candidates only;
+    - `two_tier`: `diamond_reps`, then tier 2;
+    - `kap`: called pairs by pairs mode, then the rest by `diamond_reps` and tier 2.
+    `targeted.tsv` gives CPU-h, wall time and RSS, plus the share of `diamond_full`'s mates aligned and of its best proteins recovered.
+  - **Checked so far:**
+    - devset SRR32629731 (`LOOKUP_CAND` 0.03): 104 k reads called, 92 k pairs, 12.1 targets a pair, 2,303 candidates, 44,931 with equivalents;
+    - a dry run of both scripts with stand-ins for DIAMOND, Singularity and `time`.
+    - No real DIAMOND run yet.
+  - **Needs on Codon:** the kfp-lookup image rebuilt and `lookup-profile` rerun (for `proteins` and `PREFIX.classes.parquet`), and the kfp-seedmap image rebuilt.

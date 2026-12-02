@@ -134,45 +134,192 @@ def ref(a: argparse.Namespace) -> None:
     )
 
 
-def refs(a: argparse.Namespace) -> None:
+def release_seqs(release: str, ids: pl.Series, cache: Path, threads: int) -> pl.DataFrame:
+    """protein_id, sequence of `ids` from the release, cached at `cache`."""
     import duckdb
 
-    calls = {
-        p.name.removesuffix("_pfam_lookup.reads.parquet"): called(p, a.floor)["protein"].unique()
-        for p in a.reads
-    }
-    wanted = pl.DataFrame({"protein_id": pl.concat(list(calls.values())).unique()})  # noqa: F841
-    a.out_dir.mkdir(parents=True, exist_ok=True)
-    cache = a.out_dir / "called.parquet"
     if not cache.exists():
+        wanted = pl.DataFrame({"protein_id": ids.unique()})  # noqa: F841
         con = duckdb.connect()
-        con.execute(f"SET threads = {a.threads}")
+        con.execute(f"SET threads = {threads}")
         con.execute("SET temp_directory = 'duckdb_tmp'")
-        if a.release.startswith("http"):
+        if release.startswith("http"):
             con.execute("INSTALL httpfs; LOAD httpfs")
         # ponytail: one whole scan of the release (~1 TB), as ids are spread over every row group
         con.execute(
             "COPY (SELECT s.protein_id, s.sequence FROM "
-            f"read_parquet('{a.release}/mgy_protein_sequences.parquet') s "
+            f"read_parquet('{release}/mgy_protein_sequences.parquet') s "
             "SEMI JOIN wanted w ON s.protein_id = w.protein_id) "
             f"TO '{cache}.tmp' (FORMAT parquet, COMPRESSION zstd)"
         )
         Path(f"{cache}.tmp").rename(cache)
-    seqs = pl.read_parquet(cache)
+    return pl.read_parquet(cache)
+
+
+def write_faa(seqs: pl.DataFrame, ids: pl.Series, out: Path) -> dict:
+    s = seqs.join(pl.DataFrame({"protein_id": ids.unique()}), on="protein_id").sort("protein_id")
+    with open(out, "w") as f:
+        for pid, seq in s.iter_rows():
+            f.write(f">{pid}\n{seq}\n")
+    return {
+        "proteins": ids.n_unique(),
+        "written": s.height,
+        "residues": int(s["sequence"].str.len_bytes().sum()),
+    }
+
+
+def refs(a: argparse.Namespace) -> None:
+    calls = {
+        p.name.removesuffix("_pfam_lookup.reads.parquet"): called(p, a.floor)["protein"].unique()
+        for p in a.reads
+    }
+    a.out_dir.mkdir(parents=True, exist_ok=True)
+    seqs = release_seqs(
+        a.release, pl.concat(list(calls.values())), a.out_dir / "called.parquet", a.threads
+    )
     for name, ids in calls.items():
-        s = seqs.join(pl.DataFrame({"protein_id": ids}), on="protein_id").sort("protein_id")
         d = a.out_dir / name
         d.mkdir(exist_ok=True)
-        with open(d / "ref.faa", "w") as f:
-            for pid, seq in s.iter_rows():
-                f.write(f">{pid}\n{seq}\n")
-        info = {
-            "proteins": len(ids),
-            "written": s.height,
-            "residues": int(s["sequence"].str.len_bytes().sum()),
-        }
+        info = write_faa(seqs, ids, d / "ref.faa")
         (d / "ref.json").write_text(json.dumps(info) + "\n")
         print(name, json.dumps(info))
+
+
+def mgy(e: pl.Expr) -> pl.Expr:
+    return e.str.slice(4).cast(pl.Int64)
+
+
+def equivalents(path: Path) -> pl.DataFrame:
+    """PREFIX.classes.parquet as protein, equivalent (ints), each protein its own equivalent."""
+    c = pl.read_parquet(path).explode("equivalents", empty_as_null=True).drop_nulls()
+    c = c.select(protein=mgy(pl.col("protein")), equivalent=mgy(pl.col("equivalents")))
+    own = c.select("protein", equivalent="protein").unique()
+    return pl.concat([own, c]).unique()
+
+
+def lookup_targets(reads: Path, floor: float) -> pl.DataFrame:
+    """Each read the lookup called at or over the floor: read, pair, mate, protein (each candidate
+    as an int)."""
+    x = pl.read_parquet(reads, columns=["read", "similarity", "proteins"])
+    return (
+        x.filter(pl.col("proteins").is_not_null() & (pl.col("similarity") >= floor))
+        .explode("proteins", empty_as_null=True)
+        .drop_nulls("proteins")
+        .select(
+            "read",
+            pair=pl.col("read").map_elements(mate_id, return_dtype=pl.String),
+            mate=pl.when(pl.col("read").str.ends_with("_2")).then(2).otherwise(1).cast(pl.Int8),
+            protein=mgy(pl.col("proteins")),
+        )
+        .unique()
+    )
+
+
+def write_pairs(t: pl.DataFrame, out: Path) -> int:
+    """t: pair, protein -> PAIRS.tsv for seedmap's pairs mode; the pairs written."""
+    g = t.group_by("pair").agg(pl.col("protein").unique().sort().cast(pl.String).str.join(","))
+    g.sort("pair").write_csv(out, separator="\t", include_header=False)
+    return g.height
+
+
+def classes_of(reads: Path) -> Path:
+    return Path(str(reads).removesuffix(".reads.parquet") + ".classes.parquet")
+
+
+def sample_targets(reads: Path, floor: float) -> tuple[pl.DataFrame, pl.Series, pl.Series]:
+    """A sample's pair, protein (every candidate and its equivalents), the lookup's reference
+    (every candidate) and that with the equivalents."""
+    c = classes_of(reads)
+    eq = (
+        equivalents(c)
+        if c.exists()
+        else pl.DataFrame(schema={"protein": pl.Int64, "equivalent": pl.Int64})
+    )
+    t = lookup_targets(reads, floor)
+    reps = t["protein"].unique()
+    full = pl.concat(
+        [reps, eq.join(pl.DataFrame({"protein": reps}), on="protein")["equivalent"]]
+    ).unique()
+    expanded = t.join(eq, on="protein", how="left").select(
+        "pair", protein=pl.coalesce("equivalent", "protein")
+    )
+    return expanded, reps, full
+
+
+def targets(a: argparse.Namespace) -> None:
+    """The targeted mapper's inputs for each sample, from one scan of the release: DIR/<sample>/
+    pairs.tsv (each called pair's candidates and their equivalents), reps.faa (the lookup's
+    reference: every candidate), full.faa (with their equivalents) and targets.json."""
+    per = {
+        p.name.removesuffix(".reads.parquet").removesuffix("_pfam_lookup"): (
+            p,
+            sample_targets(p, a.floor),
+        )
+        for p in a.reads
+    }
+    a.out_dir.mkdir(parents=True, exist_ok=True)
+    every = pl.concat([x[1][2] for x in per.values()])
+    seqs = release_seqs(a.release, every, a.out_dir / "targets.parquet", a.threads)
+    for name, (reads, (expanded, reps, full)) in per.items():
+        d = a.out_dir / name
+        d.mkdir(exist_ok=True)
+        info = {
+            "lookup": str(reads),
+            "reads_called": lookup_targets(reads, a.floor)["read"].n_unique(),
+            "pairs": write_pairs(expanded, d / "pairs.tsv"),
+            "targets_per_pair": expanded.unique().height / max(expanded["pair"].n_unique(), 1),
+            "reps": write_faa(seqs, reps, d / "reps.faa"),
+            "full": write_faa(seqs, full, d / "full.faa"),
+        }
+        (d / "targets.json").write_text(json.dumps(info, indent=1) + "\n")
+        print(name, json.dumps(info))
+
+
+def tier2(a: argparse.Namespace) -> None:
+    """Tier 2's PAIRS.tsv: each pair's proteins hit in tier 1 (DIAMOND against reps.faa) and their
+    equivalents."""
+    eq = equivalents(a.classes)
+    h = hits(a.lines).select(
+        pair=pl.col("qseqid").map_elements(mate_id, return_dtype=pl.String),
+        protein=pl.col("sseqid").cast(pl.Int64),
+    )
+    x = h.join(eq, on="protein", how="left").select(
+        "pair", protein=pl.coalesce("equivalent", "protein")
+    )
+    print(json.dumps({"pairs": write_pairs(x.unique(), a.out), "targets": x.unique().height}))
+
+
+def covered(a: argparse.Namespace) -> None:
+    """For the mates the lookup called, and the other mates of called pairs: the share whose best
+    line from DIAMOND against the full reference is among the pair's targets (PAIRS.tsv)."""
+    t = lookup_targets(a.reads, a.floor)
+    p = pl.read_csv(a.pairs, separator="\t", has_header=False, new_columns=["pair", "protein"])
+    p = (
+        p.with_columns(pl.col("protein").str.split(","))
+        .explode("protein", empty_as_null=True)
+        .with_columns(pl.col("protein").cast(pl.Int64))
+    )
+    h = hits(a.full).with_columns(
+        pair=pl.col("qseqid").map_elements(mate_id, return_dtype=pl.String),
+        sseqid=pl.col("sseqid").cast(pl.Int64),
+    )
+    best = h.sort("bitscore", descending=True).unique(["mate", "qseqid"], keep="first")
+    ok = best.join(p, left_on=["pair", "sseqid"], right_on=["pair", "protein"], how="semi")
+    calledm = t.select("pair", "mate").unique()
+    inp = best.join(p.select("pair").unique(), on="pair", how="semi")
+    cm = inp.join(calledm, on=["pair", "mate"], how="semi")
+    om = inp.join(calledm, on=["pair", "mate"], how="anti")
+    share = lambda d: d.join(ok, on=["mate", "qseqid"], how="semi").height / max(d.height, 1)  # noqa: E731
+    out = {
+        "mates_aligned": best.height,
+        "mates_of_called_pairs_aligned": inp.height,
+        "called_mates_aligned": cm.height,
+        "called_mates_best_in_targets": share(cm),
+        "other_mates_aligned": om.height,
+        "other_mates_best_in_targets": share(om),
+    }
+    Path(f"{a.out}.covered.json").write_text(json.dumps(out, indent=1) + "\n")
+    print(json.dumps(out, indent=1))
 
 
 def best_lines(path: Path, mate: int) -> pl.DataFrame:
@@ -337,15 +484,22 @@ def gather(a: argparse.Namespace) -> None:
     print(json.dumps(out, indent=1))
 
 
+def ncols(path: Path) -> int:
+    with open(path) as f:
+        line = f.readline()
+    return line.count("\t") + 1 if line else 6
+
+
 def hits(paths: list[Path]) -> pl.DataFrame:
-    """Every line's mate (its file, 1-based, and name), protein and bit score."""
+    """Every line's mate (its file, 1-based, and name), protein and bit score; DIAMOND's
+    ``qseqid sseqid pident length bitscore btop`` or call's ``qseqid sseqid bitscore ...``."""
     return pl.concat(
         [
             pl.read_csv(
                 p,
                 separator="\t",
                 has_header=False,
-                columns=[0, 1, 4],
+                columns=[0, 1, 4 if ncols(p) == 6 else 2],
                 new_columns=["qseqid", "sseqid", "bitscore"],
                 schema_overrides={"sseqid": pl.String},
                 raise_if_empty=False,
@@ -399,6 +553,19 @@ def check() -> None:
         0.0,
         1,
     ), c
+    # tier 2: a call-format line on protein 1 brings its equivalent 7; protein 3 has none
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as t:
+        cls, ln, out = Path(t, "c.parquet"), Path(t, "l.tsv"), Path(t, "p.tsv")
+        pl.DataFrame(
+            {"protein": ["MGYP000000000001"], "equivalents": [["MGYP000000000007"]]}
+        ).write_parquet(cls)
+        ln.write_text(
+            "R.1\t1\t50.0\t1\t90\t1\t30\t1\t30\t100.0\t30\nR.2\t3\t40.0\t1\t90\t1\t30\t1\t30\t100.0\t30\n"
+        )
+        tier2(argparse.Namespace(lines=[ln], classes=cls, out=out))
+        assert out.read_text() == "R.1\t1,7\nR.2\t3\n", out.read_text()
     print("ok")
 
 
@@ -433,9 +600,34 @@ def main() -> None:
     g.add_argument("--diamond", type=Path, nargs="+", required=True)
     g.add_argument("--out", required=True)
     g.add_argument("--floor", type=float, default=0.4)
+    tg = sub.add_parser("targets")
+    tg.add_argument("--reads", type=Path, nargs="+", required=True)
+    tg.add_argument("--release", required=True)
+    tg.add_argument("--out-dir", type=Path, required=True)
+    tg.add_argument("--floor", type=float, default=0.4)
+    tg.add_argument("--threads", type=int, default=8)
+    t2 = sub.add_parser("tier2")
+    t2.add_argument("--lines", type=Path, nargs="+", required=True)
+    t2.add_argument("--classes", type=Path, required=True)
+    t2.add_argument("--out", type=Path, required=True)
+    cv = sub.add_parser("covered")
+    cv.add_argument("--reads", type=Path, required=True)
+    cv.add_argument("--pairs", type=Path, required=True)
+    cv.add_argument("--full", type=Path, nargs="+", required=True)
+    cv.add_argument("--out", required=True)
+    cv.add_argument("--floor", type=float, default=0.4)
     sub.add_parser("check")
     a = p.parse_args()
-    run = {"ref": ref, "refs": refs, "measure": measure, "gather": gather, "compare": compare}
+    run = {
+        "ref": ref,
+        "refs": refs,
+        "measure": measure,
+        "gather": gather,
+        "compare": compare,
+        "targets": targets,
+        "tier2": tier2,
+        "covered": covered,
+    }
     run.get(a.cmd, lambda _: check())(a)
 
 
