@@ -745,12 +745,14 @@ fn cand() -> f64 {
 /// in posterior falls back on) the ones it may come from. A cluster that explains many reads, as the read's own
 /// protein does over every window of its gene, takes the reads it shares with clusters that explain few. Clusters
 /// that are always tied together stay equal, so their reads stay ambiguous, and list them all as candidates.
-pub fn resolve(sets: &[Vec<u64>]) -> Vec<Resolved> {
+/// Also returns the groups no read tells apart that a read lists one of: that one first, then the rest (LOOKUP_CLASSES).
+pub fn resolve(sets: &[Vec<(u64, f64)>]) -> (Vec<Resolved>, Vec<Vec<u64>>) {
     use std::collections::HashMap;
     let mut id: HashMap<u64, u32> = HashMap::new();
-    let ix: Vec<Vec<u32>> = sets.iter().map(|s| s.iter().map(|&u| { let n = id.len() as u32; *id.entry(u).or_insert(n) }).collect()).collect();
-    // reads with the same tied clusters are one term, counted
-    let mut uniq: HashMap<Vec<u32>, f64> = HashMap::new();
+    let ix: Vec<Vec<(u32, u64)>> = sets.iter()
+        .map(|s| s.iter().map(|&(u, w)| { let n = id.len() as u32; (*id.entry(u).or_insert(n), w.to_bits()) }).collect()).collect();
+    // reads with the same candidates and weights are one term, counted
+    let mut uniq: HashMap<Vec<(u32, u64)>, f64> = HashMap::new();
     for s in ix.iter().filter(|s| s.len() > 1) {
         let mut k = s.clone();
         k.sort_unstable();
@@ -759,7 +761,7 @@ pub fn resolve(sets: &[Vec<u64>]) -> Vec<Resolved> {
     let mut pi = vec![0.0f64; id.len()];
     let fixed: Vec<f64> = { // the reads with one cluster, the same every round
         let mut f = vec![0.0; id.len()];
-        ix.iter().filter(|s| s.len() == 1).for_each(|s| f[s[0] as usize] += 1.0);
+        ix.iter().filter(|s| s.len() == 1).for_each(|s| f[s[0].0 as usize] += 1.0);
         f
     };
     let n = ix.iter().filter(|s| !s.is_empty()).count().max(1) as f64;
@@ -767,15 +769,15 @@ pub fn resolve(sets: &[Vec<u64>]) -> Vec<Resolved> {
     if !uniq.is_empty() {
         // in a fixed order: a HashMap's differs run to run, and the sums' rounding with it, which named the other of
         // an exact tie (2 reads in 104,111 on the devset)
-        let mut terms: Vec<(&Vec<u32>, f64)> = uniq.iter().map(|(k, &w)| (k, w)).collect();
+        let mut terms: Vec<(&Vec<(u32, u64)>, f64)> = uniq.iter().map(|(k, &w)| (k, w)).collect();
         terms.sort_unstable_by(|a, b| a.0.cmp(b.0));
         // ponytail: one thread, a family at a time; rounds until no share moves by 1e-6 of a read's, at most 500
         for _ in 0..500 {
             let mut next = fixed.clone();
             for (s, w) in &terms {
-                let z: f64 = s.iter().map(|&u| pi[u as usize]).sum();
+                let z: f64 = s.iter().map(|&(u, l)| pi[u as usize] * f64::from_bits(l)).sum();
                 if z > 0.0 {
-                    s.iter().for_each(|&u| next[u as usize] += w * pi[u as usize] / z);
+                    s.iter().for_each(|&(u, l)| next[u as usize] += w * pi[u as usize] * f64::from_bits(l) / z);
                 }
             }
             let mut moved = 0.0f64;
@@ -790,19 +792,53 @@ pub fn resolve(sets: &[Vec<u64>]) -> Vec<Resolved> {
         }
     }
     let min = cand();
-    sets.iter().zip(&ix).map(|(s, i)| {
-        let z: f64 = i.iter().map(|&u| pi[u as usize]).sum();
-        let post: Vec<f64> = i.iter().map(|&u| if z > 0.0 { pi[u as usize] / z } else { 1.0 / i.len() as f64 }).collect();
+    // clusters no read tells apart: candidates of the same reads with the same weights, so the same posterior
+    // everywhere. A read lists one of each (the first, as named), as one serves the reads as well as all: on the devset
+    // they cut a sample's reference 2.4-15x (LOOKUP_CLASSES=0: list them all)
+    let classes = std::env::var("LOOKUP_CLASSES").map_or(true, |x| x != "0");
+    let mut sig = vec![0u64; id.len()];
+    if classes {
+        for (k, s) in ix.iter().enumerate() {
+            for &(u, w) in s {
+                sig[u as usize] = hash(sig[u as usize] ^ hash(k as u64 ^ w.rotate_left(17)));
+            }
+        }
+    }
+    let calls: Vec<Resolved> = sets.iter().zip(&ix).map(|(s, i)| {
+        let z: f64 = i.iter().map(|&(u, l)| pi[u as usize] * f64::from_bits(l)).sum();
+        let post: Vec<f64> = i.iter()
+            .map(|&(u, l)| if z > 0.0 { pi[u as usize] * f64::from_bits(l) / z } else { 1.0 / i.len() as f64 }).collect();
         // the first of the highest, so an exact tie names what the hash order named before
         let best = (0..s.len()).fold(None, |b: Option<usize>, j| match b { Some(b) if post[b] >= post[j] => Some(b), _ => Some(j) });
         let floor = best.map_or(0.0, |b| min * post[b]);
         let mut c: Vec<usize> = (0..s.len()).filter(|&j| post[j] >= floor).collect();
         c.sort_by(|&a, &b| post[b].total_cmp(&post[a]).then(a.cmp(&b)));
+        if classes {
+            let mut seen = std::collections::HashSet::new();
+            c.retain(|&j| seen.insert(sig[i[j].0 as usize]));
+        }
         match best {
-            Some(b) => Resolved { unit: s[b], share: post[b], cands: c.iter().map(|&j| s[j]).collect() },
+            Some(b) => Resolved { unit: s[b].0, share: post[b], cands: c.iter().map(|&j| s[j].0).collect() },
             None => Resolved { unit: 0, share: 0.0, cands: vec![] },
         }
-    }).collect()
+    }).collect();
+    let mut groups = vec![];
+    if classes {
+        let mut by: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (&u, &k) in &id {
+            by.entry(sig[k as usize]).or_default().push(u);
+        }
+        let mut done = std::collections::HashSet::new();
+        for u in calls.iter().flat_map(|c| &c.cands) {
+            let g = &by[&sig[id[u] as usize]];
+            if g.len() > 1 && done.insert(sig[id[u] as usize]) {
+                let mut rest: Vec<u64> = g.iter().copied().filter(|x| x != u).collect();
+                rest.sort_unstable();
+                groups.push([vec![*u], rest].concat());
+            }
+        }
+    }
+    (calls, groups)
 }
 
 /// bundle-query DIR QUERIES OUT K SECOND [MARGIN]: QUERIES is the same stream with no schemes, a row's accession being
@@ -827,6 +863,12 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
     // reads searched, and rows they took to the column and banded scores
     let rows: [AtomicU64; 3] = Default::default();
     let expand: Option<i16> = std::env::var("LOOKUP_EXPAND").ok().map(|x| x.parse().unwrap());
+    // LOOKUP_NEAR d (default 10): a read's candidates for the tie-break are the clusters within d of its best banded
+    // score, not only those tied at it, each weighed exp(LOOKUP_LAMBDA * (score - best)) (BLOSUM62's half bits:
+    // ln 2 / 2), so an abundant protein takes back a read a sequencing error moved to a relative. Devset, six Zymo
+    // runs: precision of distinct proteins +6-19 points, recall_1 -0.006 at most; 20 no better than 10; 0: exact ties
+    let near_d: i16 = std::env::var("LOOKUP_NEAR").map_or(10, |x| x.parse().unwrap());
+    let lambda: f64 = std::env::var("LOOKUP_LAMBDA").map_or(std::f64::consts::LN_2 / 2.0, |x| x.parse().unwrap());
     // the exact shortcut (`exact_rows`), in a family with no more than LOOKUP_EXACT rows (representatives and members)
     // a distinct read: its index costs about 2 us a row (every member decoded), and saves about 5 ms a read settled
     // (devset, 2026-12-02). 0: never
@@ -843,6 +885,7 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
         }).collect()
     });
     let traced = Mutex::new(String::from(TRACE_HEADER));
+    let mut eq = String::new();
     while let Some(acc) = i.u32() {
         let (len, n, _) = (i.u32().unwrap() as usize, i.u32().unwrap() as usize, i.u32().unwrap());
         let qs: Vec<Row> = (0..n).map(|_| i.row(0).expect("the queries end inside a family")).collect();
@@ -1007,6 +1050,7 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                 cpu[0].fetch_add(ns(t), Relaxed);
                 for (((q, (row, pos)), keep), short) in batch.iter().zip(&rp).zip(kept).zip(short) {
                     let own: i32 = q.seq.iter().filter(|&&a| a < 20).map(|&a| bl[a as usize][a as usize] as i32).sum();
+                    let mut scored: Vec<(i16, usize)> = vec![]; // every banded score, with LOOKUP_NEAR
                     let best: (i16, Vec<usize>) = if let Some(rows) = short {
                         exact_n[0].fetch_add(1, Relaxed);
                         (own as i16, rows)
@@ -1094,6 +1138,9 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                     };
                     for &(_, r) in v.iter().take_while(|x| x.0 >= cut) {
                         let Some(sc) = band(r) else { continue };
+                        if near_d > 0 {
+                            scored.push((sc, r));
+                        }
                         if sc > best.0 {
                             best = (sc, vec![r]);
                         } else if sc == best.0 && sc > 0 {
@@ -1128,10 +1175,14 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                     }
                     best
                     };
-                    let mut tied: Vec<u64> = best.1.iter().map(|&r| row_of(r).unit()).collect();
-                    tied.sort_unstable_by_key(|&u| (hash(u), u)); // an exact tie in posterior names the first
-                    tied.dedup();
-                    let mut l = format!("{}\t{}\t{own}\t{}", q.acc, best.0, tied.len());
+                    // the candidates: (cluster, its best score), the tied and those within LOOKUP_NEAR
+                    let mut tied: Vec<(u64, i16)> = best.1.iter().map(|&r| (row_of(r).unit(), best.0))
+                        .chain(scored.iter().filter(|x| x.0 > 0 && x.0 >= best.0 - near_d && x.0 < best.0).map(|&(sc, r)| (row_of(r).unit(), sc)))
+                        .collect();
+                    // in hash order, as an exact tie in posterior names the first; a cluster once, at its best
+                    tied.sort_unstable_by_key(|&(u, sc)| (hash(u), u, std::cmp::Reverse(sc)));
+                    tied.dedup_by_key(|x| x.0);
+                    let nties = tied.iter().filter(|x| x.1 == best.0).count();
                     let mut labels = String::new();
                     for sch in 0..if lay.n > 0 { lay.schemes } else { 0 } {
                         let mut c: std::collections::BTreeMap<u16, usize> = Default::default();
@@ -1140,8 +1191,7 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                         let top = c.iter().max_by_key(|(&x, &n)| (n, x > 0, std::cmp::Reverse(x))).map_or(0, |x| *x.0);
                         write!(labels, "\t{top}").unwrap();
                     }
-                    l.push('\t');
-                    mine.push((q.acc, l, labels, tied));
+                    mine.push((q.acc, (own, best.0, nties), labels, tied));
                 }
             }
             lines.lock().unwrap().extend(mine);
@@ -1151,22 +1201,34 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
             let at: std::collections::HashMap<u64, usize> = l.iter().enumerate().map(|(k, x)| (x.0, k)).collect();
             let copies: Vec<_> = (0..qs.len()).filter(|&j| dup[j] != j).map(|j| {
                 let x = &l[at[&qs[dup[j]].acc]];
-                (qs[j].acc, format!("{}{}", qs[j].acc, &x.1[x.1.find('\t').unwrap()..]), x.2.clone(), x.3.clone())
+                (qs[j].acc, x.1, x.2.clone(), x.3.clone())
             }).collect();
             l.extend(copies);
         }
         l.sort_unstable_by_key(|x| x.0);
-        let sets: Vec<Vec<u64>> = l.iter_mut().map(|x| std::mem::take(&mut x.3)).collect();
-        let calls = resolve(&sets);
+        let sets: Vec<Vec<(u64, f64)>> = l.iter()
+            .map(|x| x.3.iter().map(|&(u, sc)| (u, (lambda * (sc - x.1 .1) as f64).exp())).collect()).collect();
+        let (calls, groups) = resolve(&sets);
+        for g in groups {
+            let rest: Vec<String> = g[1..].iter().map(|u| u.to_string()).collect();
+            writeln!(eq, "{}\t{}", g[0], rest.join(",")).unwrap();
+        }
         for (x, c) in l.iter().zip(calls) {
             let cands: Vec<String> = c.cands.iter().map(|u| u.to_string()).collect();
-            writeln!(o, "{}{}{}\t{:.4}\t{}", x.1, c.unit, x.2, c.share, cands.join(",")).unwrap();
+            let (own, top, nties) = x.1;
+            // the score of the cluster named, which with LOOKUP_NEAR may be under the read's best
+            let sc = x.3.iter().find(|y| y.0 == c.unit).map_or(top, |y| y.1);
+            writeln!(o, "{}\t{sc}\t{own}\t{nties}\t{}{}\t{:.4}\t{}", x.0, c.unit, x.2, c.share, cands.join(",")).unwrap();
         }
         t_read += (t1 - t0).as_secs_f64();
         t_decode += (t2 - t1).as_secs_f64();
         t_search += t2.elapsed().as_secs_f64();
     }
     std::fs::write(out, o).unwrap();
+    // the groups no read tells apart that reads list one of: OUT.classes, the one listed, then the rest
+    let mut p = out.as_os_str().to_owned();
+    p.push(".classes");
+    std::fs::write(p, eq).unwrap();
     if let Ok(p) = std::env::var("LOOKUP_TRACE_OUT") {
         std::fs::write(p, traced.into_inner().unwrap()).unwrap();
     }
@@ -1203,23 +1265,40 @@ mod tests {
     }
     #[test]
     fn resolve_breaks_ties_by_abundance() {
+        let one = |s: &[Vec<u64>]| -> Vec<Vec<(u64, f64)>> { s.iter().map(|x| x.iter().map(|&u| (u, 1.0)).collect()).collect() };
         // gene protein 1 over five windows; homologues 2 and 3 share one window each; 7 and 8 always tied
-        let sets = vec![vec![1], vec![2, 1], vec![1, 3], vec![1, 2], vec![1], vec![8, 7], vec![7, 8], vec![]];
-        let r = resolve(&sets);
+        let sets = one(&[vec![1], vec![2, 1], vec![1, 3], vec![1, 2], vec![1], vec![8, 7], vec![7, 8], vec![]]);
+        let r = resolve(&sets).0;
         for x in &r[..5] {
             assert_eq!((x.unit, x.cands.as_slice()), (1, &[1u64][..]), "{r:?}");
             assert!(x.share > 0.99, "{r:?}");
         }
-        // equal, so the first of the hash order (the set's own order) is named, and both are candidates
+        // equal, so the first of the hash order (the set's own order) is named; no read tells them apart, so it alone
+        // is listed
         assert_eq!((r[5].unit, r[6].unit), (8, 7));
-        assert!((r[5].share - 0.5).abs() < 1e-9 && r[5].cands.len() == 2);
+        assert!((r[5].share - 0.5).abs() < 1e-9 && r[5].cands == [8], "{r:?}");
         assert_eq!(r[7], Resolved { unit: 0, share: 0.0, cands: vec![] });
         // no read of a cluster alone: the one in more sets takes them
-        let r = resolve(&[vec![4, 5], vec![5, 6], vec![5]]);
+        let r = resolve(&one(&[vec![4, 5], vec![5, 6], vec![5]])).0;
         assert!(r.iter().all(|x| x.unit == 5 && x.share > 0.99), "{r:?}");
-        // an even tie of 30, under 0.1 of the read each: all listed, the named first
-        let r = resolve(&[(1..=30).collect::<Vec<u64>>()]);
+        // an even tie of 30 on one read, under 0.1 of it each: no read tells them apart, so the named one is listed
+        let (r, g) = resolve(&one(&[(1..=30).collect::<Vec<u64>>()]));
+        assert_eq!((g.len(), g[0][0], g[0].len()), (1, r[0].unit, 30), "{g:?}");
+        assert_eq!(r[0].cands, [r[0].unit], "{r:?}");
+        // and told apart (each with a read of its own), all 30 are listed, the named first
+        let mut sets: Vec<Vec<u64>> = vec![(1..=30).collect()];
+        sets.extend((1..=30).map(|u| vec![u]));
+        let r = resolve(&one(&sets)).0;
         assert_eq!((r[0].cands.len(), r[0].cands[0]), (30, r[0].unit), "{r:?}");
+        // near candidates: a read with an error scores 9 best, a little over gene protein 1, which explains ten other
+        // reads; weighed by its lower score, protein 1 still takes it. Alone, 9 keeps it.
+        let near = |w: f64| [vec![vec![(9, 1.0), (1, w)]], vec![vec![(1, 1.0)]; 10]].concat();
+        assert_eq!(resolve(&near((-2.0f64).exp())).0[0].unit, 1);
+        assert_eq!(resolve(&[vec![(9, 1.0), (1, (-2.0f64).exp())]]).0[0].unit, 9);
+        // 7 and 8 tie on every read: one of them listed; 5 is told apart by a read of its own, so it stays
+        let r = resolve(&one(&[vec![7, 8, 5], vec![8, 7], vec![7, 8], vec![5]])).0;
+        assert_eq!(r[0].cands.len(), 2, "{r:?}");
+        assert!(r[0].cands.contains(&r[0].unit) && r[0].cands.contains(&5), "{r:?}");
     }
     /// What reading gives back: members without their accessions.
     fn known(rows: &[Row]) -> Vec<Row> {

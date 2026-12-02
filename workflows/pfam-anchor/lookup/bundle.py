@@ -554,6 +554,7 @@ def profile(a: argparse.Namespace) -> None:
     )
     tmp.unlink()
     calls.unlink()
+    write_classes(Path(f"{calls}.classes"), f"{a.out}.classes.parquet")
     c = c.with_columns(
         qid=pl.col("qid").cast(pl.UInt32), similarity=pl.col("score") / pl.col("self").clip(1)
     )
@@ -574,7 +575,6 @@ def profile(a: argparse.Namespace) -> None:
             .drop("name")
         )
     x = x.drop("fam")
-    mgyp = lambda e: pl.format("MGYP{}", e.cast(pl.String).str.zfill(12))  # noqa: E731
     x = x.with_columns(
         protein=pl.when(pl.col("acc") > 0).then(mgyp(pl.col("acc"))),
         # the tie broken by abundance (bundle-query's EM over the family's reads), and every
@@ -600,11 +600,38 @@ def part_families(acc: pl.Series, part: int, nparts: int) -> list[int]:
     return n.filter(which == part)["acc"].to_list()
 
 
+def mgyp(e: pl.Expr) -> pl.Expr:
+    return pl.format("MGYP{}", e.cast(pl.String).str.zfill(12))
+
+
+def write_classes(src: Path, out: str) -> None:
+    """bundle-query's OUT.classes (proteins no read tells apart, of which reads list the first) as
+    PREFIX.classes.parquet: protein, equivalents. The first goes to the reference; all are
+    reported."""
+    if not src.exists():  # a bundle-query that predates them
+        return
+    c = pl.read_csv(
+        src,
+        separator="\t",
+        has_header=False,
+        schema={"protein": pl.Int64, "equivalents": pl.String},
+        raise_if_empty=False,
+    )
+    c.select(
+        mgyp(pl.col("protein")).alias("protein"),
+        pl.col("equivalents").str.split(",").list.eval(mgyp(pl.element().cast(pl.Int64))),
+    ).write_parquet(out)
+    src.unlink()
+
+
 def merge(a: argparse.Namespace) -> None:
     """The parts of a profile (profile --part I/N, each its own PREFIX) into the profile one run
     would write."""
     m = manifest_of(a.bundle)
     x = pl.concat([pl.read_parquet(p) for p in a.parts], how="vertical_relaxed").sort("qid")
+    cl = [Path(str(p).replace(".reads.parquet", ".classes.parquet")) for p in a.parts]
+    if all(p.exists() for p in cl):
+        pl.concat([pl.read_parquet(p) for p in cl]).write_parquet(f"{a.out}.classes.parquet")
     if x["qid"].n_unique() != x.height or (x.height and x["qid"].max() != x.height - 1):
         sys.exit(
             f"{len(a.parts)} parts hold {x.height} alignments, not the whole sample's: "

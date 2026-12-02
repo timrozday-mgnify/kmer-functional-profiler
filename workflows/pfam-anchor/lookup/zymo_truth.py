@@ -24,7 +24,8 @@ score:
   read_right      of reads on a gene domain, the share called to one of its closest proteins
   precision       of the distinct proteins called in the sample (each read's best call), the share
                   that are some Zymo gene domain's closest protein; _reads weighs them by reads,
-                  _gene_reads counts only reads with a Zymo gene
+                  _gene_reads counts only reads with a Zymo gene; precision_gene: distinct proteins
+                  called by reads with a Zymo gene (proteins_gene of them)
   truth_proteins  the distinct closest proteins of gene domains with >= 1 read; truth_called: of
                   those, called for some read of the sample
 """
@@ -121,8 +122,13 @@ def truth_sets(t):
     )
 
 
-def score(calls, rg, truth):
-    """Per gene domain, and the sample's figures (a dict)."""
+def score(calls, rg, truth, unique=True, classes=None):
+    """Per gene domain, and the sample's figures (a dict). unique: also recall_N_unique,
+    read_right_unique and read_right_any_unique, from the reads that match one gene only: a read of
+    a window several genes share (strains of a species) counts for each, so a rare strain's gene can
+    have reads, every one called to an abundant strain's protein, and no read of its own (D6331's
+    E. coli, devset 2026-12-02). classes: bundle.py's PREFIX.classes (protein, equivalents): a
+    read's candidates count with their equivalents, which no read tells apart."""
     import polars as pl
 
     sets = truth_sets(truth)
@@ -134,6 +140,23 @@ def score(calls, rg, truth):
             .drop_nulls()
             .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64))
         )
+        if classes is not None and classes.height:
+            eq = (
+                classes.select(
+                    p=pl.col("protein").str.slice(4).cast(pl.Int64),
+                    protein=pl.concat_list("protein", "equivalents"),
+                )
+                .explode("protein")
+                .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64))
+            )
+            cand = pl.concat(
+                [
+                    cand,
+                    cand.join(eq, left_on="protein", right_on="p").select(
+                        "qid", protein="protein_right"
+                    ),
+                ]
+            ).unique()
     else:
         cand = calls.select("qid", "protein")
     on = rg.join(calls.select("qid", "pfam", "protein"), on="qid").join(
@@ -188,11 +211,22 @@ def score(calls, rg, truth):
         pl.col("protein").cast(pl.Int64)
     )
     out["precision_gene_reads"] = float(g["protein"].is_in(list(every)).mean() or 0)
+    # of the distinct proteins called by reads with a Zymo gene, the share that are some gene
+    # domain's closest: the wrong proteins the lookup names, less reads of genes the standard lacks
+    gp = g["protein"].unique()
+    out["proteins_gene"] = gp.len()
+    out["precision_gene"] = float(gp.is_in(list(every)).mean() or 0)
     seen = sets.join(per.select("gene", "pfam"), on=["gene", "pfam"], how="semi")
     tp = set(seen["protein"].to_list())
     out["truth_proteins"] = len(tp)
     out["truth_called"] = len(tp & set(called["protein"].to_list()))
     out["truth_similarity_median"] = float(domains_["similarity"].median() or 0)
+    if unique:
+        one = rg.join(rg.group_by("qid").len().filter(pl.col("len") == 1), on="qid", how="semi")
+        _, u = score(calls, one, truth, unique=False, classes=classes)
+        for k in ("recall_1", "recall_any_1", "recall_10", "read_right", "read_right_any"):
+            out[f"{k}_unique"] = u[k]
+        out["domains_unique_1"] = u["domains_1"]
     return per, out
 
 

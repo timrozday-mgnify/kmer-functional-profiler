@@ -316,9 +316,31 @@ def run(a: argparse.Namespace) -> None:
                 tr = sample_trace(d, s, rg, truth, a.trace, a.seed, allowed)
             got, reads, traced = lookup(a, d, s, allowed, tr)
             row |= got
+        # the cost to the next step: candidates a called read, and the distinct proteins over every
+        # candidate list (the named protein where a read has none), which DIAMOND maps every read to
+        bc = best_calls(reads, a.floor)
+        if "proteins" in bc.columns:
+            cands = bc.select(
+                pl.coalesce(
+                    pl.col("proteins"),
+                    pl.concat_list(
+                        pl.format("MGYP{}", pl.col("protein").cast(pl.String).str.zfill(12))
+                    ),
+                )
+            )
+            row["cands_per_read"] = round(float(cands.to_series().list.len().mean() or 0), 3)
+            row["reference_proteins"] = cands.to_series().explode().n_unique()
+        row["named_proteins"] = bc["protein"].n_unique()
+        cl = Path(str(reads).replace(".reads.parquet", ".classes.parquet"))
+        if cl.exists():  # the reference's proteins, with the equivalents reported beside them
+            eq = pl.read_parquet(cl)
+            row["reported_proteins"] = row.get("reference_proteins", 0) + int(
+                eq["equivalents"].list.len().sum() or 0
+            )
         if has_truth:
             calls = best_calls(reads, a.floor).with_columns(pl.col("qid").cast(pl.UInt32))
-            per, out = score(calls, rg, truth)
+            cl = Path(str(reads).replace(".reads.parquet", ".classes.parquet"))
+            per, out = score(calls, rg, truth, classes=pl.read_parquet(cl) if cl.exists() else None)
             per.write_parquet(a.out / f"{s}.domains.parquet")
             row |= out
             if not a.baseline and a.trace:
