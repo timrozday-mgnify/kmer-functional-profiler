@@ -1199,3 +1199,17 @@ Added 2026-12-02 at the user's request. The pfam mode of `~/Documents/sequencing
     - HMM-column clustering for reads below it, benchmarked against PenguiN.
   - Measurements first: false SNVs on Zymo, strain recall on simulated strains.
   - Added the same day: sequencing-error-model's pfam fit (stop anchor plus locus mixture) as calibrated qualities, a truth-free precision estimate from nonsense calls, a binomial pre-screen of pileup columns (the speed-up), and DADA2-style partitioning for the de novo route.
+- 2026-12-02: **kap map: reads the lookup already assigned, and reps then members, explored** (user's request; nothing built).
+  - **DIAMOND can't take per-read targets.** It has no query-target pair list and no realign of given pairs. Its filters (`--taxonlist`, `--taxon-exclude`, `--seqidlist`, the last for BLAST databases only) apply to the whole database. `--iterate` re-searches only queries with no hit, which suits a single best hit but not `--top 10`.
+  - **Workarounds with DIAMOND alone:** runs partitioned by the reads' lookup groups, each with its own small database, then a filter on the output. The per-run cost and the cross-group hits make this worse than aligning the pairs directly.
+  - **Pairs whose target is known need no search.** The lookup gives each assigned read its family, protein, candidates and equivalents, and its diagonal through the domain row. A banded alignment of the read's frame to those proteins is microseconds, against DIAMOND's 0.4–3.6 ms a read (0.19–1.75 CPU-h per M pairs). The tie set is at least as complete as DIAMOND's within the domain, because the lookup scans every MGnify protein of the family, not the sample reference.
+  - **The ceiling is low.** The lookup assigns about 16% of reads. With mate first (the mate's best hit is the lookup's protein for a median .52 of called pairs), about 25% of reads leave DIAMOND. That is a cut of a quarter at most, not several-fold.
+  - **The bigger lever is the reference: reps, then members.**
+    - At `LOOKUP_CAND` 0.03 on the devset families, the class representatives are 2.0–5.3 k proteins, against 8.4–46 k with their equivalents (2.6–20×). DIAMOND's cost per pair grows with reference residues (lookup-map table).
+    - Tier 1 is DIAMOND against the class representatives. Tier 2 lifts each hit to its class's equivalents and its MGnify90 cluster's members, by a representative-to-member alignment made once and the read rescored on the lifted diagonal. This is targeted alignment again, not a second DIAMOND run.
+    - The bundle's members are domain rows only and carry no accession, so full-length members come from the release (`mapref.py refs`).
+  - **Risk.** Equivalents are identical over the reads the lookup saw, not over the whole protein. Mates and flanks can tell them apart, which is exactly what tier 2 rescoring is for.
+  - **To measure on Codon** (needs the kfp-lookup image rebuilt with the tie-break and classes):
+    - for assigned reads, the share whose DIAMOND best hit is among the lookup's candidates and equivalents;
+    - DIAMOND's CPU on assigned reads and called pairs' mates against the rest;
+    - DIAMOND against class representatives against the full reported set: time, mates aligned, and best hits recovered after tier 2.
