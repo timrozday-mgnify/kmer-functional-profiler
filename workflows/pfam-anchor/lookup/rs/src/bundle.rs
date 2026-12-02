@@ -94,6 +94,43 @@ impl Row {
     }
 }
 
+/// Rows in a few vectors rather than a `Row` each, which is 96 bytes and two allocations before its residues: a
+/// cluster's decoded members, held while a family is searched. `row(i)` gives row i back.
+#[derive(Default)]
+pub struct Packed {
+    heads: Vec<(u64, u64, u16, u8, u8, u32, u32)>, // acc, cluster, hmm_from, left, right, where seq and ops end
+    seq: Vec<u8>,
+    ops: Vec<(u8, u16)>,
+    labels: Vec<u16>, // schemes a row
+    schemes: usize,
+}
+impl Packed {
+    pub fn new(rows: &[Row]) -> Packed {
+        let mut p = Packed { schemes: rows.first().map_or(0, |r| r.labels.len()), ..Default::default() };
+        for r in rows {
+            p.seq.extend_from_slice(&r.seq);
+            p.ops.extend_from_slice(&r.ops);
+            p.labels.extend_from_slice(&r.labels);
+            p.heads.push((r.acc, r.cluster, r.hmm_from, r.left, r.right, p.seq.len() as u32, p.ops.len() as u32));
+        }
+        p
+    }
+    pub fn row(&self, i: usize) -> Row {
+        let (acc, cluster, hmm_from, left, right, se, oe) = self.heads[i];
+        let (ss, os) = if i == 0 { (0, 0) } else { (self.heads[i - 1].5, self.heads[i - 1].6) };
+        Row {
+            acc,
+            hmm_from,
+            left,
+            right,
+            ops: self.ops[os as usize..oe as usize].to_vec(),
+            seq: self.seq[ss as usize..se as usize].to_vec(),
+            labels: self.labels[i * self.schemes..(i + 1) * self.schemes].to_vec(),
+            cluster,
+        }
+    }
+}
+
 /// Where each of a row's residues falls in another row (its parent), given the parent's position at each column
 /// (`Row::columns`): through the columns both cover, and for flanks, inserts and columns the parent lacks, at the same
 /// offset from the nearest such column before (after, for the left flank). None when the rows share no column.
@@ -392,7 +429,7 @@ pub fn read_block(b: &[u8]) -> Result<Block, String> {
     let l = layout(b)?;
     let mut rows = (0..l.reps).map(|i| l.rep(i)).collect::<Result<Vec<_>, _>>()?;
     for k in 0..l.clusters.len() {
-        let m = l.members(k, &rows)?;
+        let m = l.members(k)?;
         rows.extend(m);
     }
     Ok(Block { acc: l.acc, len: l.len, reps: l.reps, bits: l.part[0].to_vec(), rows })
@@ -532,12 +569,13 @@ impl Layout<'_> {
         r.seq = unpack5(bytes, r.seq.len());
         Ok(r)
     }
-    /// The members of cluster k, given the representatives (`rep`, all of them).
-    pub fn members(&self, k: usize, reps: &[Row]) -> Result<Vec<Row>, String> {
+    /// The members of cluster k; their parents (representatives) are decoded here, as few as the cluster has.
+    pub fn members(&self, k: usize) -> Result<Vec<Row>, String> {
         let (acc, len, nr, part) = (self.acc, self.len, self.reps, &self.part);
         let c = self.clusters[k];
         let ([mut o, mut q, mut pa, mut ra], mut last) = (c.at, c.last);
-        let mut ppos: Vec<(usize, Vec<u16>)> = vec![]; // the parents' positions by column: a cluster has few parents
+        // the parents and their positions by column: a cluster has few parents
+        let mut ppos: Vec<(usize, Row, Vec<u16>)> = vec![];
         let mut out = Vec::with_capacity(c.n);
         for j in c.first..c.first + c.n {
             let mut r = self.row_head(nr + j);
@@ -552,7 +590,16 @@ impl Layout<'_> {
             let pi = last + unzigzag(unleb(part[5], &mut pa).ok_or("short parents")?);
             last = pi;
             let pi = usize::try_from(pi).ok().filter(|&x| x < nr).ok_or_else(|| format!("PF{acc:05}: a member's parent is not a representative"))?;
-            let parent = &reps[pi];
+            let at = match ppos.iter().position(|x| x.0 == pi) {
+                Some(x) => x,
+                None => {
+                    let parent = self.rep(pi)?;
+                    let cols = parent.columns(len)?.1;
+                    ppos.push((pi, parent, cols));
+                    ppos.len() - 1
+                }
+            };
+            let parent = &ppos[at].1;
             r.cluster = parent.acc;
             if let Some(w) = clipped {
                 let c0 = r.hmm_from as usize - 1;
@@ -561,14 +608,7 @@ impl Layout<'_> {
                     return Err(format!("PF{acc:05}: a member's columns are not all its parent's"));
                 }
             }
-            let at = match ppos.iter().position(|x| x.0 == pi) {
-                Some(x) => x,
-                None => {
-                    ppos.push((pi, parent.columns(len)?.1));
-                    ppos.len() - 1
-                }
-            };
-            let m = mapping(&r, &ppos[at].1);
+            let m = mapping(&r, &ppos[at].2);
             let (mut p, mut literal_at) = (0, vec![]);
             while p < sl {
                 let (a, e) = get_pair(part[6], &mut ra).ok_or("short runs")?;
@@ -702,7 +742,10 @@ pub fn resolve(sets: &[Vec<u64>]) -> Vec<Resolved> {
     let n = ix.iter().filter(|s| !s.is_empty()).count().max(1) as f64;
     pi.iter_mut().for_each(|p| *p = 1.0 / id.len().max(1) as f64);
     if !uniq.is_empty() {
-        let terms: Vec<(&Vec<u32>, f64)> = uniq.iter().map(|(k, &w)| (k, w)).collect();
+        // in a fixed order: a HashMap's differs run to run, and the sums' rounding with it, which named the other of
+        // an exact tie (2 reads in 104,111 on the devset)
+        let mut terms: Vec<(&Vec<u32>, f64)> = uniq.iter().map(|(k, &w)| (k, w)).collect();
+        terms.sort_unstable_by(|a, b| a.0.cmp(b.0));
         // ponytail: one thread, a family at a time; rounds until no share moves by 1e-6 of a read's, at most 500
         for _ in 0..500 {
             let mut next = fixed.clone();
@@ -783,10 +826,10 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
         let lay = layout(&b).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((lay.acc, lay.len), (acc, len));
         let nr = lay.reps; // the first stage sees representatives only
-        let reps: Vec<Row> = par_map(nr, if nr < 4096 { 1 } else { threads }, |r| {
-            let x = lay.rep(r).and_then(|x| x.walk(len, |_, _| {}).map(|_| x));
-            x.unwrap_or_else(|e| panic!("PF{acc:05} {e}"))
-        });
+        // a representative's accession, and the whole row, decoded when wanted: kept decoded, the rows took ~300 bytes
+        // each (3.7 GB for PF00005's 12 M)
+        let rep_acc = |r: usize| lay.head(r).0;
+        let rep_row = |r: usize| lay.rep(r).unwrap_or_else(|e| panic!("PF{acc:05} {e}"));
         let bits = &lay.part[0];
         // the representatives' residues by column, each row written by one thread
         // the representatives' residues by column (the first stage) and by row (the column scores), each row written
@@ -795,7 +838,9 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
         let (mp, rp) = (Shared(m.as_mut_ptr()), Shared(rm.as_mut_ptr()));
         parallel(nr.div_ceil(4096), threads.min(nr.div_ceil(4096)), |t| {
             let (mp, rp) = (&mp, &rp);
-            for (r, x) in reps.iter().enumerate().skip(t * 4096).take(4096) {
+            for r in t * 4096..nr.min((t + 1) * 4096) {
+                let x = rep_row(r);
+                x.walk(len, |_, _| {}).unwrap_or_else(|e| panic!("PF{acc:05} {e}"));
                 // SAFETY: walk checked the columns (c < len), and row r is this thread's only
                 x.walk(len, |c, p| unsafe {
                     *mp.0.add(c * nr + r) = x.seq[p];
@@ -804,33 +849,33 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
             }
         });
         // a cluster's members and their residues by column, decoded when a read first keeps the cluster
-        let members: Vec<OnceLock<(Vec<Row>, Vec<u8>)>> = (0..lay.clusters.len()).map(|_| OnceLock::new()).collect();
-        let cluster = |k: usize| -> &(Vec<Row>, Vec<u8>) {
+        let members: Vec<OnceLock<(Packed, Vec<u8>)>> = (0..lay.clusters.len()).map(|_| OnceLock::new()).collect();
+        let cluster = |k: usize| -> &(Packed, Vec<u8>) {
             members[k].get_or_init(|| {
                 let t = Instant::now();
-                let x = lay.members(k, &reps).unwrap_or_else(|e| panic!("{e}"));
+                let x = lay.members(k).unwrap_or_else(|e| panic!("{e}"));
                 let mut codes = vec![NONE; x.len() * len];
                 for (r, ch) in x.iter().zip(codes.chunks_mut(len)) {
                     r.walk(len, |c, p| ch[c] = r.seq[p]).unwrap_or_else(|e| panic!("PF{acc:05} {e}"));
                 }
                 cpu[1].fetch_add(ns(t), Relaxed);
-                (x, codes)
+                (Packed::new(&x), codes)
             })
         };
-        let member = |j: usize| -> &Row {
+        let member = |j: usize| -> Row {
             let k = lay.clusters.partition_point(|c| c.first + c.n <= j);
-            &cluster(k).0[j - lay.clusters[k].first]
+            cluster(k).0.row(j - lay.clusters[k].first)
         };
-        let row_of = |r: usize| if r < nr { &reps[r] } else { member(r - nr) };
+        let row_of = |r: usize| -> Row { if r < nr { rep_row(r) } else { member(r - nr) } };
         // the traced units' representatives, and the rows of their clusters (representative first)
         let rep_of: std::collections::HashMap<u64, usize> = if qs.iter().any(|q| trace.contains_key(&q.acc)) {
-            reps.iter().enumerate().map(|(r, x)| (x.acc, r)).collect()
+            (0..nr).map(|r| (rep_acc(r), r)).collect()
         } else {
             Default::default()
         };
         let unit_rows = |r: usize| -> Vec<usize> {
             let mut v = vec![r];
-            if let Ok(k) = lay.clusters.binary_search_by_key(&reps[r].acc, |c| c.acc) {
+            if let Ok(k) = lay.clusters.binary_search_by_key(&rep_acc(r), |c| c.acc) {
                 cluster(k);
                 v.extend((0..lay.clusters[k].n).map(|t| nr + lay.clusters[k].first + t));
             }
@@ -870,7 +915,7 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                     }).collect();
                     let mut members_t = 0;
                     if !lay.clusters.is_empty() {
-                        let mut us: Vec<u64> = keep.iter().map(|&r| reps[r as usize].acc).collect();
+                        let mut us: Vec<u64> = keep.iter().map(|&r| rep_acc(r as usize)).collect();
                         us.sort_unstable();
                         us.dedup();
                         for u in us {
@@ -986,6 +1031,12 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_gives_rows_back() {
+        let r = rows();
+        let p = Packed::new(&r);
+        assert!((0..r.len()).all(|i| p.row(i) == r[i]));
+    }
     #[test]
     fn resolve_breaks_ties_by_abundance() {
         // gene protein 1 over five windows; homologues 2 and 3 share one window each; 7 and 8 always tied
