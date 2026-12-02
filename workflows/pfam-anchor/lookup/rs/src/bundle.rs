@@ -115,6 +115,15 @@ impl Packed {
         }
         p
     }
+    /// Rows held.
+    pub fn rows(&self) -> usize {
+        self.heads.len()
+    }
+    /// Row i's residues.
+    pub fn seq(&self, i: usize) -> &[u8] {
+        let s0 = if i == 0 { 0 } else { self.heads[i - 1].5 };
+        &self.seq[s0 as usize..self.heads[i].5 as usize]
+    }
     pub fn row(&self, i: usize) -> Row {
         let (acc, cluster, hmm_from, left, right, se, oe) = self.heads[i];
         let (ss, os) = if i == 0 { (0, 0) } else { (self.heads[i - 1].5, self.heads[i - 1].6) };
@@ -676,6 +685,34 @@ pub fn build(out: &Path, t: f32) {
     std::fs::write(out.join("families.tsv"), tsv).unwrap();
 }
 
+/// The exact shortcut's windows: KW residues, sampled by content (a window whose hash is 0 mod KS), so identical
+/// sequences sample the same windows wherever they lie.
+const KW: usize = 10;
+const KS: u32 = 4;
+fn sampled(seq: &[u8], mut f: impl FnMut(u32)) {
+    // a rolling hash, base 21 (exact below 21^KW < 2^64), mixed; a window with a residue past 19 is skipped
+    const POW: u64 = 21u64.pow(KW as u32 - 1);
+    let (mut h, mut run) = (0u64, 0usize);
+    for (i, &a) in seq.iter().enumerate() {
+        if a >= 20 {
+            (h, run) = (0, 0);
+            continue;
+        }
+        if run == KW {
+            h -= seq[i - KW] as u64 * POW;
+        } else {
+            run += 1;
+        }
+        h = h * 21 + a as u64;
+        if run == KW {
+            let m = (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
+            if m % KS == 0 {
+                f(m);
+            }
+        }
+    }
+}
+
 /// Reads to a batch of the first stage (`scan_batch`).
 const BATCH: usize = 16;
 /// LOOKUP_TRACE_OUT's columns: a traced read and unit; whether the unit has a representative row in the family;
@@ -804,6 +841,12 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
     // reads searched, and rows they took to the column and banded scores
     let rows: [AtomicU64; 3] = Default::default();
     let expand: Option<i16> = std::env::var("LOOKUP_EXPAND").ok().map(|x| x.parse().unwrap());
+    // the exact shortcut (`exact_rows`), in a family with no more than LOOKUP_EXACT rows (representatives and members)
+    // a distinct read: its index costs about 2 us a row (every member decoded), and saves about 5 ms a read settled
+    // (devset, 2026-12-02). 0: never
+    let exact_rows_a_read: usize = std::env::var("LOOKUP_EXACT").map_or(3000, |x| x.parse().unwrap());
+    // reads the shortcut settled, members decoded for its index, families indexed
+    let exact_n: [AtomicU64; 3] = Default::default();
     let ns = |t: Instant| t.elapsed().as_nanos() as u64;
     // LOOKUP_TRACE: lines `qid<TAB>unit,unit...` (the truth's clusters); where each unit falls out goes to
     // LOOKUP_TRACE_OUT (TRACE_HEADER). For diagnosis only: it decodes the truth's members whether kept or not.
@@ -880,6 +923,65 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
             cluster(k).0.row(j - lay.clusters[k].first)
         };
         let row_of = |r: usize| -> Row { if r < nr { rep_row(r) } else { member(r - nr) } };
+        let cluster_of = |r: usize| lay.clusters.binary_search_by_key(&rep_acc(r), |c| c.acc).ok();
+        // the exact shortcut's index: (window hash, representative), each sampled window of a cluster's rows
+        // (representative and members, all decoded here) once
+        let members_n: usize = lay.clusters.iter().map(|c| c.n).sum();
+        let exact = !uq.is_empty() && (nr + members_n) <= exact_rows_a_read.saturating_mul(uq.len());
+        let exact_ix: Vec<(u32, u32)> = if exact {
+            exact_n[2].fetch_add(1, Relaxed);
+            parallel(lay.clusters.len(), threads, |k| { cluster(k); });
+            exact_n[1].fetch_add(members_n as u64, Relaxed);
+            let parts: Vec<Mutex<Vec<(u32, u32)>>> = (0..nr.div_ceil(4096)).map(|_| Default::default()).collect();
+            parallel(parts.len(), threads, |t| {
+                let (mut out, mut hs) = (vec![], vec![]);
+                for r in t * 4096..nr.min((t + 1) * 4096) {
+                    hs.clear();
+                    sampled(&rep_row(r).seq, |h| hs.push(h));
+                    if let Some(k) = cluster_of(r) {
+                        let p = &cluster(k).0;
+                        (0..p.rows()).for_each(|i| sampled(p.seq(i), |h| hs.push(h)));
+                    }
+                    hs.sort_unstable();
+                    hs.dedup();
+                    out.extend(hs.iter().map(|&h| (h, r as u32)));
+                }
+                *parts[t].lock().unwrap() = out;
+            });
+            let mut ix: Vec<(u32, u32)> = parts.into_iter().flat_map(|p| p.into_inner().unwrap()).collect();
+            ix.sort_unstable();
+            ix
+        } else {
+            vec![]
+        };
+        // The exact shortcut: the rows whose sequence holds the read's whole, found through the read's sampled window
+        // with the fewest clusters. Such a row scores the read's own score, which no row can pass (BLOSUM62 scores a
+        // residue highest against itself), so these rows are the read's ties, from the whole family. None when no row
+        // holds the read, or the read samples no window: the full search.
+        let exact_rows = |q: &Row| -> Option<Vec<usize>> {
+            // each window's clusters (sorted by representative); a row holding the read holds every window of it, so
+            // its cluster is in every list: the shortest list, kept where the others hold it too
+            let mut lists: Vec<&[(u32, u32)]> = vec![];
+            sampled(&q.seq, |h| {
+                let lo = exact_ix.partition_point(|x| x.0 < h);
+                lists.push(&exact_ix[lo..lo + exact_ix[lo..].partition_point(|x| x.0 == h)]);
+            });
+            lists.sort_by_key(|l| l.len());
+            let (first, rest) = lists.split_first()?;
+            let holds = |t: &[u8]| t.windows(q.seq.len()).any(|w| w == &q.seq[..]);
+            let mut rows = vec![];
+            for &(_, r) in first.iter().filter(|x| rest.iter().all(|l| l.binary_search_by_key(&x.1, |y| y.1).is_ok())) {
+                let r = r as usize;
+                // a cluster is tied through its first row that holds the read: ties are clusters
+                if holds(&rep_row(r).seq) {
+                    rows.push(r);
+                } else if let Some(k) = cluster_of(r) {
+                    let p = &cluster(k).0;
+                    rows.extend((0..p.rows()).find(|&i| holds(p.seq(i))).map(|i| nr + lay.clusters[k].first + i));
+                }
+            }
+            (!rows.is_empty()).then_some(rows)
+        };
         // the traced units' representatives, and the rows of their clusters (representative first)
         let rep_of: std::collections::HashMap<u64, usize> = if qs.iter().any(|q| trace.contains_key(&q.acc)) {
             (0..nr).map(|r| (rep_acc(r), r)).collect()
@@ -912,9 +1014,17 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                 let cws: Vec<Vec<(usize, u8, u16)>> = rp.iter()
                     .map(|(row, _)| (0..len).filter(|&c| row[c] < 20).map(|c| (c, row[c], bits[20 * c + row[c] as usize] as u16)).collect())
                     .collect();
-                let kept = scan_batch(&m, nr, &cws, k.clamp(1, nr.max(1)));
+                let short: Vec<Option<Vec<usize>>> = batch.iter().map(|q| if exact { exact_rows(q) } else { None }).collect();
+                let need: Vec<Vec<(usize, u8, u16)>> = cws.iter().zip(&short).filter(|x| x.1.is_none()).map(|x| x.0.clone()).collect();
+                let mut scanned = scan_batch(&m, nr, &need, k.clamp(1, nr.max(1))).into_iter();
+                let kept: Vec<Vec<u32>> = short.iter().map(|x| if x.is_none() { scanned.next().unwrap() } else { vec![] }).collect();
                 cpu[0].fetch_add(ns(t), Relaxed);
-                for ((q, (row, pos)), keep) in batch.iter().zip(&rp).zip(kept) {
+                for (((q, (row, pos)), keep), short) in batch.iter().zip(&rp).zip(kept).zip(short) {
+                    let own: i32 = q.seq.iter().filter(|&&a| a < 20).map(|&a| bl[a as usize][a as usize] as i32).sum();
+                    let best: (i16, Vec<usize>) = if let Some(rows) = short {
+                        exact_n[0].fetch_add(1, Relaxed);
+                        (own as i16, rows)
+                    } else {
                     let t = Instant::now();
                     let cols: Vec<usize> = (0..len).filter(|&c| row[c] < 20).collect();
                     let col_score = |x: &[u8]| kadane(cols.iter().map(|&c| if x[c] < 21 { bl[row[c] as usize][x[c] as usize] } else { -4 }));
@@ -1014,7 +1124,8 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                                  best.1.iter().any(|r| rows.contains(r)) as u8).unwrap();
                         traced.lock().unwrap().push_str(&l);
                     }
-                    let own: i32 = q.seq.iter().filter(|&&a| a < 20).map(|&a| bl[a as usize][a as usize] as i32).sum();
+                    best
+                    };
                     let mut tied: Vec<u64> = best.1.iter().map(|&r| row_of(r).unit()).collect();
                     tied.sort_unstable_by_key(|&u| (hash(u), u)); // an exact tie in posterior names the first
                     tied.dedup();
@@ -1061,12 +1172,27 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
     let r: Vec<f64> = rows.iter().map(|x| x.load(Relaxed) as f64).collect();
     eprintln!("read {t_read:.2} s, decode {t_decode:.2} s, search {t_search:.2} s on {threads} threads; \
                search CPU: first stage {:.1} s, members {:.1} s, columns {:.1} s, banded {:.1} s; \
-               rows a read: {:.0} to the column score, {:.0} to the banded", c[0], c[1], c[2], c[3], r[1] / r[0].max(1.0), r[2] / r[0].max(1.0));
+               rows a read: {:.0} to the column score, {:.0} to the banded; exact shortcut: {} reads in {} families, {} members decoded for it",
+               c[0], c[1], c[2], c[3], r[1] / r[0].max(1.0), r[2] / r[0].max(1.0), exact_n[0].load(Relaxed), exact_n[2].load(Relaxed), exact_n[1].load(Relaxed));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_sampled_by_content() {
+        let s: Vec<u8> = (0..200u64).map(|i| (hash(i) % 20) as u8).collect();
+        let (mut a, mut b) = (vec![], vec![]);
+        sampled(&s[50..150], |h| a.push(h));
+        let shifted = [vec![3u8; 7], s[50..150].to_vec()].concat();
+        sampled(&shifted, |h| b.push(h));
+        b.retain(|h| a.contains(h));
+        assert!(!a.is_empty() && a == b, "{a:?} {b:?}");
+        // a residue past 19 breaks windows
+        let mut c = vec![];
+        sampled(&[s[50..55].to_vec(), vec![20], s[55..60].to_vec()].concat(), |h| c.push(h));
+        assert!(c.is_empty());
+    }
     #[test]
     fn packed_gives_rows_back() {
         let r = rows();
