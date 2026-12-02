@@ -36,9 +36,11 @@ its representative.
 profile writes PREFIX.<scheme>.tsv (label, reads, mean similarity), PREFIX.reads.parquet (every
 alignment's call, weak ones too) and PREFIX.summary.json. A read counts once a scheme, for its
 best-scoring alignment; calls under --floor of the read's own score are dropped. Where several
-proteins tie for a read's best score, `protein` is the one bundle-query's EM over the family's reads
-gives the most of it (`share`); `proteins` lists every protein with 0.1 of the named protein's
-share or more, so a genuinely ambiguous read keeps them all.
+proteins tie for a read's best score (or come within 10 of it), `protein` is the one bundle-query's
+EM over the family's reads gives the most of it (`share`); `proteins` lists the named protein, then
+the read's other candidates tied or near on the most of the family's reads, at most 5
+(LOOKUP_TOP), one of each group no read tells apart; PREFIX.classes.parquet holds each listed
+protein's equivalents in such a group.
 """
 
 import argparse
@@ -577,8 +579,8 @@ def profile(a: argparse.Namespace) -> None:
     x = x.drop("fam")
     x = x.with_columns(
         protein=pl.when(pl.col("acc") > 0).then(mgyp(pl.col("acc"))),
-        # the tie broken by abundance (bundle-query's EM over the family's reads), and every
-        # protein with 0.1 of the named one's share or more: several where the read is ambiguous
+        # the tie broken by abundance (bundle-query's EM over the family's reads), and the read's
+        # candidates: the named, then the best supported (bundle.rs resolve)
         proteins=pl.when(pl.col("acc") > 0).then(
             pl.col("cands").str.split(",").list.eval(mgyp(pl.element().cast(pl.Int64)))
         ),

@@ -734,11 +734,11 @@ pub struct Resolved {
     pub share: f64,
     pub cands: Vec<u64>,
 }
-/// Share of the named cluster's posterior a cluster needs to be listed as one of a read's candidates: 0.1, or
-/// `LOOKUP_CAND` (0 lists every tied cluster, as a truth set wants). Relative, so an even tie of many lists them all:
-/// with 0.1 of the read, a tie of 30 listed none (devset, 2026-12-02).
-fn cand() -> f64 {
-    std::env::var("LOOKUP_CAND").ok().and_then(|x| x.parse().ok()).unwrap_or(0.1)
+/// With `LOOKUP_CAND` set, a read's candidates are the clusters with that share of the named cluster's posterior or
+/// more (0 lists every tied cluster, as a truth set wants); unset, the named and then the clusters tied or near on the
+/// most reads (`resolve`).
+fn cand() -> Option<f64> {
+    std::env::var("LOOKUP_CAND").ok().map(|x| x.parse().unwrap())
 }
 
 /// Ties broken by abundance: an EM over a family's clusters, each read's tied clusters (`sets`, in the order a tie
@@ -792,6 +792,15 @@ pub fn resolve(sets: &[Vec<(u64, f64)>]) -> (Vec<Resolved>, Vec<Vec<u64>>) {
         }
     }
     let min = cand();
+    // a read's candidates, unless LOOKUP_CAND: the named, then the clusters tied or near on the most of the family's
+    // reads, at most LOOKUP_TOP (5) in all. The EM's posterior drives a cluster whose reads another cluster also
+    // explains, with a few more, to nothing, though it is often the read's true protein (conserved families, where
+    // one consensus-like protein collects reads of many species); its support stays near the named one's. Devset,
+    // six Zymo runs: gene domains with the truth among their reads' candidates .958-.981 by posterior (0.001),
+    // .980-.988 with 3 (1.3-2.9 candidates a read), .986-.993 with 5 (1.4-4.5)
+    let top: usize = std::env::var("LOOKUP_TOP").map_or(5, |x| x.parse().unwrap());
+    let mut support = vec![0u32; id.len()];
+    ix.iter().flatten().for_each(|&(u, _)| support[u as usize] += 1);
     // clusters no read tells apart: candidates of the same reads with the same weights, so the same posterior
     // everywhere. A read lists one of each (the first, as named), as one serves the reads as well as all: on the devset
     // they cut a sample's reference 2.4-15x (LOOKUP_CLASSES=0: list them all)
@@ -810,12 +819,27 @@ pub fn resolve(sets: &[Vec<(u64, f64)>]) -> (Vec<Resolved>, Vec<Vec<u64>>) {
             .map(|&(u, l)| if z > 0.0 { pi[u as usize] * f64::from_bits(l) / z } else { 1.0 / i.len() as f64 }).collect();
         // the first of the highest, so an exact tie names what the hash order named before
         let best = (0..s.len()).fold(None, |b: Option<usize>, j| match b { Some(b) if post[b] >= post[j] => Some(b), _ => Some(j) });
-        let floor = best.map_or(0.0, |b| min * post[b]);
-        let mut c: Vec<usize> = (0..s.len()).filter(|&j| post[j] >= floor).collect();
-        c.sort_by(|&a, &b| post[b].total_cmp(&post[a]).then(a.cmp(&b)));
+        let mut c: Vec<usize> = match min {
+            Some(min) => {
+                let floor = best.map_or(0.0, |b| min * post[b]);
+                let mut c: Vec<usize> = (0..s.len()).filter(|&j| post[j] >= floor).collect();
+                c.sort_by(|&a, &b| post[b].total_cmp(&post[a]).then(a.cmp(&b)));
+                c
+            }
+            None => {
+                let mut c: Vec<usize> = (0..s.len()).collect();
+                let sup = |j: usize| support[i[j].0 as usize];
+                c.sort_by(|&a, &b| (Some(b) == best).cmp(&(Some(a) == best))
+                    .then(sup(b).cmp(&sup(a))).then(post[b].total_cmp(&post[a])).then(a.cmp(&b)));
+                c
+            }
+        };
         if classes {
             let mut seen = std::collections::HashSet::new();
             c.retain(|&j| seen.insert(sig[i[j].0 as usize]));
+        }
+        if min.is_none() && top > 0 {
+            c.truncate(top);
         }
         match best {
             Some(b) => Resolved { unit: s[b].0, share: post[b], cands: c.iter().map(|&j| s[j].0).collect() },
@@ -1270,7 +1294,8 @@ mod tests {
         let sets = one(&[vec![1], vec![2, 1], vec![1, 3], vec![1, 2], vec![1], vec![8, 7], vec![7, 8], vec![]]);
         let r = resolve(&sets).0;
         for x in &r[..5] {
-            assert_eq!((x.unit, x.cands.as_slice()), (1, &[1u64][..]), "{r:?}");
+            // named 1; a homologue sharing the read's window is still listed after it (by support)
+            assert_eq!((x.unit, x.cands[0]), (1, 1), "{r:?}");
             assert!(x.share > 0.99, "{r:?}");
         }
         // equal, so the first of the hash order (the set's own order) is named; no read tells them apart, so it alone
@@ -1285,16 +1310,24 @@ mod tests {
         let (r, g) = resolve(&one(&[(1..=30).collect::<Vec<u64>>()]));
         assert_eq!((g.len(), g[0][0], g[0].len()), (1, r[0].unit, 30), "{g:?}");
         assert_eq!(r[0].cands, [r[0].unit], "{r:?}");
-        // and told apart (each with a read of its own), all 30 are listed, the named first
+        // and told apart (each with a read of its own), LOOKUP_TOP of them are listed, the named first
         let mut sets: Vec<Vec<u64>> = vec![(1..=30).collect()];
         sets.extend((1..=30).map(|u| vec![u]));
         let r = resolve(&one(&sets)).0;
-        assert_eq!((r[0].cands.len(), r[0].cands[0]), (30, r[0].unit), "{r:?}");
+        assert_eq!((r[0].cands.len(), r[0].cands[0]), (5, r[0].unit), "{r:?}");
         // near candidates: a read with an error scores 9 best, a little over gene protein 1, which explains ten other
         // reads; weighed by its lower score, protein 1 still takes it. Alone, 9 keeps it.
         let near = |w: f64| [vec![vec![(9, 1.0), (1, w)]], vec![vec![(1, 1.0)]; 10]].concat();
         assert_eq!(resolve(&near((-2.0f64).exp())).0[0].unit, 1);
         assert_eq!(resolve(&[vec![(9, 1.0), (1, (-2.0f64).exp())]]).0[0].unit, 9);
+        // support: 1 ties gene protein 2 on ten reads and has three more (another species' conserved windows), so the
+        // EM names 1 and gives 2 nothing; 2 is listed next all the same, before 9, tied on one read only
+        let mut sets: Vec<Vec<u64>> = vec![vec![1, 2, 9]];
+        sets.extend(std::iter::repeat_n(vec![1, 2], 9));
+        sets.extend(std::iter::repeat_n(vec![1], 3));
+        let r = resolve(&one(&sets)).0;
+        assert_eq!(r[0].cands, [1, 2, 9], "{r:?}");
+        assert!(r[0].unit == 1 && r[0].share > 0.99, "{r:?}");
         // 7 and 8 tie on every read: one of them listed; 5 is told apart by a read of its own, so it stays
         let r = resolve(&one(&[vec![7, 8, 5], vec![8, 7], vec![7, 8], vec![5]])).0;
         assert_eq!(r[0].cands.len(), 2, "{r:?}");
