@@ -22,6 +22,7 @@
 #   K=20000  SECOND=20000  the truth's search, against the reads' 2,000 and 1,000
 #   PARTS=32  PART_CPUS=4  PART_MEM=32G  PART_TIME=12:00:00   each array task's share and request
 #   SAMPLES='ERR2984773 ...' (the six Zymo runs by default)
+#   LOOKUP=<dir> OUT=results-<name>  `sbatch run.sh score` on lookup-profile's calls in LOOKUP (the truth as built)
 # Read, in results/:
 #   summary.tsv              every sample: recall_1, recall_10 (and _any: a read's candidates), read_right,
 #                            precision (distinct proteins called), precision_reads, precision_gene_reads,
@@ -99,19 +100,24 @@ score)
         singularity exec --bind "$out" --bind "$BUNDLE" "$LOOKUP_SIF" python3 /opt/lookup/bundle.py merge \
             --bundle "$BUNDLE" --parts "${ps[@]}" --out "$out/truth/$b"
     done
+    # LOOKUP=<lookup-profile's OUT>: score its calls (<sample>_pfam_lookup.reads.parquet, .classes.parquet beside)
+    # in place of the arm's, into OUT (results-<name>: the truth stays in results/)
+    O=${OUT:-results} && mkdir -p "$O" && o2=$(realpath "$O")
     for s in $SAMPLES; do
         b=${BUNDLE_OF[$s]:?$s is not a Zymo run}
         p=$RESULTS/$s/function-summary/pfam/$s
-        [[ -s results/$s.calls.parquet ]] || $PY "$L/zymo_truth.py" reads --reads "${p}_pfam_lookup.reads.parquet" \
-            --alignments "${p}_pfam_alignments.parquet" --out "results/$s"
+        lk=${LOOKUP:+$LOOKUP/${s}_pfam_lookup.reads.parquet} && lk=${lk:-${p}_pfam_lookup.reads.parquet}
+        [[ -s $O/$s.calls.parquet ]] || $PY "$L/zymo_truth.py" reads --reads "$lk" \
+            --alignments "${p}_pfam_alignments.parquet" --out "$O/$s"
         # every called read to its gene: no masking, as a read is a short window of a gene
-        [[ -s results/$s.A.tsv ]] || d blastp --db "$out/genes/$b.dmnd" --query "$out/$s.reads.faa" --threads "$t" \
+        [[ -s $O/$s.A.tsv ]] || singularity exec --bind "$out" --bind "$o2" "$dsif" diamond blastp \
+            --db "$out/genes/$b.dmnd" --query "$o2/$s.reads.faa" --threads "$t" \
             --fast --masking 0 --max-target-seqs 25 --outfmt 6 qseqid sseqid pident length qstart qend qlen bitscore \
-            --out "$out/$s.A.tsv"
-        $PY "$L/zymo_truth.py" score --calls "results/$s.calls.parquet" --read-hits "results/$s.A.tsv" \
-            --truth "results/truth/$b.reads.parquet" --name "$s" --out "results/$s"
+            --out "$o2/$s.A.tsv"
+        $PY "$L/zymo_truth.py" score --calls "$O/$s.calls.parquet" --read-hits "$O/$s.A.tsv" \
+            --truth "results/truth/$b.reads.parquet" --name "$s" --out "$O/$s" --classes "${lk%.reads.parquet}.classes.parquet"
     done
-    { head -1 -q results/*.summary.tsv | head -1; tail -q -n +2 results/*.summary.tsv; } > results/summary.tsv
+    { head -1 -q "$O"/*.summary.tsv | head -1; tail -q -n +2 "$O"/*.summary.tsv; } > "$O/summary.tsv"
     echo finished
     ;;
 *) echo "run.sh [setup|part|score]" >&2; exit 1 ;;

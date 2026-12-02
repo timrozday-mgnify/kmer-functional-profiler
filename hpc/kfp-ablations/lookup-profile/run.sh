@@ -22,6 +22,8 @@
 #   <sample>_pfam_lookup.reads.parquet   every alignment's call: protein (its cluster's representative), similarity, labels
 #   <sample>_pfam_lookup.ko.tsv          reads per label
 #   <sample>_pfam_lookup.summary.json    alignments, reads called, under the floor
+#   <sample>_pfam_lookup.classes.parquet the listed proteins' equivalents (bundle-query from ac56995 on)
+#   <sample>_pfam_lookup.time, .err      /usr/bin/time -v; bundle-query's stage timers (the line beginning "read ")
 # Re-running submits only the samples with no summary.json.
 source ../common.sh
 OUT=${OUT:-results}
@@ -48,7 +50,10 @@ if [[ -z ${SLURM_ARRAY_TASK_ID:-} ]]; then
 fi
 IFS=$'\t' read -r sample parquet < <(sed -n "${SLURM_ARRAY_TASK_ID}p" "$OUT/samples.tsv")
 out=$(realpath "$OUT")
-singularity exec --bind "$BUNDLE" --bind "$(dirname "$HMM")" --bind "$(dirname "$parquet")" --bind "$out" "$SIF" \
+# timed (CPU, wall, peak RSS in <sample>_pfam_lookup.time); bundle-query's stage timers in <sample>_pfam_lookup.err
+/usr/bin/time -v -o "$out/${sample}_pfam_lookup.time" \
+    singularity exec --bind "$BUNDLE" --bind "$(dirname "$HMM")" --bind "$(dirname "$parquet")" --bind "$out" "$SIF" \
     python3 /opt/lookup/bundle.py profile --bundle "$BUNDLE" --hmm "$HMM" --parquet "$parquet" \
     --out "$out/${sample}_pfam_lookup" --threads "${SLURM_CPUS_PER_TASK:-8}" \
-    --floor "${FLOOR:-0.4}" --k "${K:-2000}" --second "${SECOND:-1000}" --margin "${MARGIN:-40}"
+    --floor "${FLOOR:-0.4}" --k "${K:-2000}" --second "${SECOND:-1000}" --margin "${MARGIN:-40}" \
+    2> >(tee "$out/${sample}_pfam_lookup.err" >&2)

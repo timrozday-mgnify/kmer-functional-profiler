@@ -10,7 +10,7 @@ protein (hpc/kfp-ablations/lookup-truth).
                         --out PREFIX
         PREFIX.calls.parquet and PREFIX.reads.faa, each read's best call
   zymo_truth.py score   --calls PREFIX.calls.parquet --read-hits A.tsv --truth T.reads.parquet
-                        --name S --out PREFIX
+                        --name S --out PREFIX [--classes LOOKUP.classes.parquet]
         PREFIX.summary.tsv, PREFIX.domains.parquet
   zymo_truth.py check   the self-check
 
@@ -241,7 +241,8 @@ def score_cmd(a: argparse.Namespace) -> None:
     calls = pl.read_parquet(a.calls).with_columns(pl.col("protein").cast(pl.String))
     calls = calls.with_columns(protein=pl.col("protein").str.replace("^MGYP", "").cast(pl.Int64))
     truth = pl.concat([pl.read_parquet(t) for t in a.truth], how="diagonal_relaxed")
-    per, out = score(calls, read_genes(a.read_hits), truth)
+    cl = pl.read_parquet(a.classes) if a.classes and a.classes.exists() else None
+    per, out = score(calls, read_genes(a.read_hits), truth, classes=cl)
     per.write_parquet(f"{a.out}.domains.parquet")
     row = pl.DataFrame([{"sample": a.name, **out}])
     row.write_csv(f"{a.out}.summary.tsv", separator="\t", float_precision=4)
@@ -302,6 +303,7 @@ def main() -> None:
     s.add_argument("--truth", type=Path, nargs="+", required=True)
     s.add_argument("--name", required=True)
     s.add_argument("--out", required=True)
+    s.add_argument("--classes", type=Path, help="bundle.py's PREFIX.classes.parquet, if any")
     sub.add_parser("check")
     a = p.parse_args()
     {"domains": domains, "reads": reads, "score": score_cmd, "check": lambda _: check()}[a.cmd](a)
