@@ -816,6 +816,15 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
     while let Some(acc) = i.u32() {
         let (len, n, _) = (i.u32().unwrap() as usize, i.u32().unwrap() as usize, i.u32().unwrap());
         let qs: Vec<Row> = (0..n).map(|_| i.row(0).expect("the queries end inside a family")).collect();
+        // identical queries (the same columns and residues: duplicate reads, or reads cut to the same window) are
+        // searched once and their calls copied: 17-74% of a sample's alignments on the devset (2026-12-02)
+        let (uq, dup) = {
+            let mut first: std::collections::HashMap<(u16, &[(u8, u16)], &[u8]), usize> = Default::default();
+            let dup: Vec<usize> = qs.iter().enumerate()
+                .map(|(j, q)| *first.entry((q.hmm_from, &q.ops[..], &q.seq[..])).or_insert(j)).collect();
+            let uq: Vec<usize> = (0..qs.len()).filter(|&j| dup[j] == j).collect();
+            (uq, dup)
+        };
         let Some(x) = index.iter().find(|x| x[0] == acc as u64) else { continue }; // a family with no row in the index
         assert_eq!(x[1] as usize, len, "PF{acc:05}: the reads' model has {len} columns, the index's {}", x[1]);
         let t0 = Instant::now();
@@ -888,10 +897,11 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
             let (mut buf, mut mine, mut x, mut tp) = (vec![], vec![], vec![NONE; len], vec![0u16; len]);
             loop {
                 let lo = next.fetch_add(BATCH, Relaxed);
-                let Some(batch) = qs.get(lo..(lo + BATCH).min(qs.len())) else { break };
+                let Some(batch) = uq.get(lo..(lo + BATCH).min(uq.len())) else { break };
                 if batch.is_empty() {
                     break;
                 }
+                let batch: Vec<&Row> = batch.iter().map(|&j| &qs[j]).collect();
                 let t = Instant::now();
                 let rp: Vec<(Vec<u8>, Vec<u16>)> = batch.iter()
                     .map(|q| q.columns(len).unwrap_or_else(|e| panic!("PF{acc:05}, read {e}: another Pfam release?"))).collect();
@@ -941,6 +951,9 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                     let mut best: (i16, Vec<usize>) = (0, vec![]);
                     // the banded score of row r: on the diagonal of the read's median offset to the row on shared
                     // residues; None with no shared residue
+                    // scores by target window and band: rows tied over the read's window (a median of 49 tied
+                    // clusters on the devset) are scored once
+                    let mut seen: std::collections::HashMap<(Vec<u8>, i32), i16> = Default::default();
                     let mut band = |r: usize| -> Option<i16> {
                         let rw = row_of(r);
                         rw.columns_into(&mut x, &mut tp).unwrap();
@@ -950,7 +963,13 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                         let tt = &rw.seq;
                         let a = (d - 8).clamp(0, tt.len() as i32);
                         let e = (q.seq.len() as i32 + d + 8).clamp(a, tt.len() as i32);
-                        Some(sw::score(&q.seq, &tt[a as usize..e as usize], &bl, Some((d - 8 - a, d + 8 - a)), &mut buf))
+                        let w = &tt[a as usize..e as usize];
+                        if let Some(&sc) = seen.get(&(w.to_vec(), d - a)) {
+                            return Some(sc);
+                        }
+                        let sc = sw::score(&q.seq, w, &bl, Some((d - 8 - a, d + 8 - a)), &mut buf);
+                        seen.insert((w.to_vec(), d - a), sc);
+                        Some(sc)
                     };
                     for &(_, r) in v.iter().take_while(|x| x.0 >= cut) {
                         let Some(sc) = band(r) else { continue };
@@ -1006,6 +1025,14 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
             lines.lock().unwrap().extend(mine);
         });
         let mut l = lines.into_inner().unwrap();
+        if uq.len() < qs.len() {
+            let at: std::collections::HashMap<u64, usize> = l.iter().enumerate().map(|(k, x)| (x.0, k)).collect();
+            let copies: Vec<_> = (0..qs.len()).filter(|&j| dup[j] != j).map(|j| {
+                let x = &l[at[&qs[dup[j]].acc]];
+                (qs[j].acc, format!("{}{}", qs[j].acc, &x.1[x.1.find('\t').unwrap()..]), x.2.clone(), x.3.clone())
+            }).collect();
+            l.extend(copies);
+        }
         l.sort_unstable_by_key(|x| x.0);
         let sets: Vec<Vec<u64>> = l.iter_mut().map(|x| std::mem::take(&mut x.3)).collect();
         let calls = resolve(&sets);
