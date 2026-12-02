@@ -420,6 +420,195 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
 2. **Choose** from it: the shapes and weight (the smallest weight with seeded share ≥ .99 at the bins that hold most mates), whether option 4 is needed (mates under 60%), how much mate first saves.
 3. **Build option 3** in `crates/core` beside `seedalign.rs`, written as `call`'s DIAMOND lines; compare with step 1's DIAMOND lines on the same reads (`call`'s pileups, posteriors and per-unit identity, as phase 4b).
 
+## Variants from the mapped reads (exploration)
+
+Added 2026-12-02 at the user's request. The question: after kap anchor, kap lookup and DIAMOND `--sensitive`, how should reads be stacked on references to call SNVs? It covers:
+
+- which references to stack on;
+- how to compare samples whose references differ;
+- whether an MSA, the EM and multiple mappings help;
+- what to do with reads too far from any called MGnify90 group.
+
+Nothing here is built. The numbers come from lookup-map (run-1 and run-2 calls, before the tie-break, so their reference sets will change) and from the earlier pileup measurements.
+
+**What exists already.** `kfp-pileup call` does most of this from DIAMOND lines:
+- read posteriors and the EM over sources (step 8);
+- pileups and `variants.tsv`;
+- haplotypes per target, with a novel class (step 9);
+- reads back-translated to nucleotides and a consensus CDS per unit (step 6b);
+- then bwa-mem2 to the consensus, and freebayes, LoFreq, `bcftools csq`, Floria, CliqueSNV and inStrain (step 6c).
+
+On simulated substitution-only strains it got:
+- consensus right at .992 of variant columns;
+- variant recall .998;
+- variant precision .894 (DIAMOND's lines .887). The false 10% is not yet explained.
+
+So the open work is the reference, the coordinates and the divergent reads, not the pileup itself.
+
+**One blocker.** lookup-map writes `qseqid sseqid pident length bitscore btop`. `call` needs `qseqid sseqid bitscore qstart qend sstart send qframe btop` (`crates/core/src/diamond.rs`), so the next DIAMOND run must write those columns.
+
+**How close the reads are** (share of each library's aligned mates, by identity to the mate's best called protein; from the lookup-map table above):
+
+| Samples | ≥ 90% | 70–90% | < 70% | Mates aligning to nothing |
+|---|---|---|---|---|
+| Zymo (6), human gut | .87–.94 | .05–.10 | .01–.03 | 8–23% |
+| Bird gut | .77 | .16 | .06 | 19% |
+| Marine | .61 | .20 | .18 | 49% |
+| Soil | .43 | .33 | .25 | 32% |
+| Freshwater | .28 | .41 | .31 | 46% |
+
+MGnify90 pileups cover most reads where MGnify samples the community well. In soil and freshwater they cover under half of the aligned reads, and the aligned reads are only 54–68% of the mates.
+
+### 1. Which references
+
+- **MGnify90 representatives (the default).** Their accessions are global, so a variant at (representative, position) is already comparable across samples and studies with no translation. Weakness: a 90% group can span several species of a genus, so its "SNVs" mix strain and species differences. A group needs haplotypes (step 9, Floria or CliqueSNV) before its variants mean population variation.
+- **Cluster members as extra targets, lifted to the representative.**
+  - A member closer to the sample's strain has less reference bias (fewer mismatches, so fewer reads lost at an identity floor).
+  - The bundle already stores each member against a representative row (`runs`, `mapping` in `lookup/rs/src/bundle.rs`), but only over the domain rows. A full-length member-to-representative alignment is a cheap pairwise alignment at ≥ 90%.
+  - Map to members, report on the representative.
+- **The sample's consensus (step 6b, `MAP_CONSENSUS`).** This is the best reference for nucleotide calls, since it removes reference bias. Its columns are in register with the protein: CDS columns 3c..3c+2 are reference column c. So a nucleotide site is (representative, residue, codon position) and lifts like a residue. Alleles are reported as bases at that site, not as ref/alt, because the release has no nucleotide sequence for the representative.
+- **Species pangenomes from the MGnify genome catalogues.** For strain tracking in biomes with a catalogue (human gut, marine and a few others) these are better than any protein group: nucleotide, with species known, and comparable with inStrain, MIDAS and metaSNV results. This is kfp-genomes territory (tool scope), not kap. Name it as the strain route; don't rebuild it here.
+- **Pfam HMMs, or finer profiles such as weefams.** These are frames for reads with no close group (section 5). A profile column is not a residue, so it gives coordinates but not a reference allele.
+
+### 2. Comparing samples: an index of alignments between references
+
+Variants need a key that does not depend on which reference a sample used. There are three levels, the most general first.
+
+1. **(Pfam accession, HMM match column)** for residues in domains.
+   - Every bundle row is a CIGAR against its family's HMM columns, members included through their parents. So every called protein's domain residues already map to columns. The bundle is this index for domains.
+   - Reads with a kfpfam hit get columns directly from kap anchor, with no reference at all.
+   - Insert-state residues get (column before, offset), as Pfam does. They are not comparable across proteins.
+   - Limit: domains only. Most called proteins have flanks and other regions outside any domain.
+2. **(MGnify90 representative, position)** for whole proteins. Members and the sample's consensus lift onto it (section 1).
+3. **(study group, MSA column)** across representatives.
+   - Build per study, from the union of the representatives the samples called. Group representatives that share reads (the components `call` already forms), and align each group's representatives. The domain columns serve as anchors, with DP between them, as in phase 4b's fill between pairs.
+   - Groups are small, so this is cheap. It is the only MSA that clearly earns its place (section 3).
+   - Output: a liftover table (sequence, position) → (group, column), plus (Pfam, column) where one exists.
+
+**Simpler for a single study: one reference for all samples.** Map every sample to the union of the representatives the study's samples called (two passes: lookup per sample, then map against the union). Within the study, coordinates are then identical and no liftover is needed. Mapping also improves, because every sample sees every competitor. This is what inStrain and metaSNV do. The cost is a larger DIAMOND reference. The libraries so far run 35 M–1.2 G residues each; a union grows less than the sum. The liftover (levels 1–3) is then needed only across studies, or for a results database.
+
+**The result record:**
+- coordinate system and key, e.g. `MGYP…:p.123` or `PF00005:col57`;
+- codon position for nucleotide sites;
+- allele, depth (EM-weighted), frequency;
+- the group or haplotype it belongs to.
+
+### 3. Would an MSA help?
+
+- **MSA of the reads: no.** Reads stacked on a representative are a star MSA already (the earlier "pileup as the MSA" section). Their errors come from the wrong source, not wrong columns. A read-level MSA only moves gap placement.
+- **What helps instead, at the alignment level:**
+  - left-normalise indels (as `bcftools norm` does);
+  - discount residues near indels and near alignment ends, the BAQ idea, where local alignments of divergent reads put mismatches;
+  - re-map to the sample consensus (`MAP_CONSENSUS`), which is the iteration a "realign after stacking" would give.
+- **MSA of the references within a group: yes** (section 2, level 3). Reads split between two near representatives then merge back at shared columns. Without it, each representative's pileup holds part of the depth, and variants at those columns are weaker in both.
+- **MSA inside de novo groups: a little** (section 5): only to align insert-state residues, which the HMM leaves unaligned.
+
+### 4. The EM and multiple mappings
+
+**Keep multiple mappings.** Use DIAMOND `--top 10` and `call`'s within-bits filters, with each read's weight split by posterior.
+- Evidence that ties are common: in ERR5006025, among the called pairs' mates at ≥ 95% identity, only .25 have the lookup's own protein as their best DIAMOND hit. Near-identical representatives tie.
+- With one alignment per read, the depth at shared columns depends on tie-breaking. Random tie-breaking adds noise. A fixed tie-break (the lookup's, needed for reproducible calls) biases depth towards one representative. Neither changes which allele a read carries, so the damage is to frequencies and to coverage per representative.
+- At columns that tell representatives apart, reads are not ambiguous anyway. Multiple mappings cost little there.
+
+**The EM helps if its components are small.**
+- It moves the shared-region weight of ambiguous reads to the representative their unambiguous reads support. That is the right denominator for allele frequencies.
+- The failure is known: a family-sized component, where a novel class pooled every divergent read (EM section above). Tree-index layer groups as components fixed it.
+
+**Where the EM hurts:**
+- **A source missing from the reference.** The EM must put reads somewhere, so they land on the nearest group as false SNVs at every column where the two differ. The guards are an identity floor for the SNV pileup and the novel class. The floor should be well above `call`'s 0.7: inStrain uses 0.92 read ANI, and 0.90 matches the MGnify90 definition. Reads below the floor go to section 5, not into the pileup.
+- **Low-depth groups lose weight** to their neighbours (the Zymo EM measurements: abundance for low-depth units is not yet trustworthy). Their reads then show as minor variants on the neighbour. With level 3 coordinates this is less harmful, because both are in one group's column space. Report variant frequencies per group, with the representative as an annotation.
+- **Downstream callers** (freebayes, LoFreq, inStrain) want one alignment per read with a MAPQ. Multi-mapped reads at MAPQ 0 are dropped. `HANDOFF` already writes each read's best alignment with MAPQ from the posterior, so this needs no new work.
+
+**Verdict:** multiple mappings plus soft EM weights in the pileup, with small components, an identity floor of about 0.9 for SNVs, and frequencies reported per group.
+
+### 5. Reads too far from any called group
+
+These are mates at 70–90% (5–41% of aligned mates) and below 70% (1–31%), plus mates aligning to nothing. Two routes, the cheaper first.
+
+**a. Widen the reference.** Many 70–90% reads belong to MGnify90 groups that exist but weren't called. The nearby clusters (LOOKUP_EXPAND, experimental), or a second lookup pass on reads that miss the floor, bring them in as ordinary references. Measure the effect as the share of mates crossing the 0.9 floor.
+
+**b. De novo groups in the profile frame.**
+- Reads with a Pfam hit already have HMM columns from kap anchor. In that frame the layout of every read is known, so building haplotypes is clustering in a fixed coordinate system, not general assembly: no overlap graph, no repeat ambiguity.
+- A greedy centroid pass per family:
+  1. take the deepest unassigned read;
+  2. take its consensus over the columns covered so far;
+  3. recruit reads at ≥ 90% identity over at least about 25 shared columns;
+  4. update the consensus, so it grows along the columns;
+  5. repeat until no read is left.
+- Each group's consensus is then a de novo reference: map its reads to it, and call SNVs and step 9 haplotypes within it.
+- Groups compare across samples by clustering their consensuses at 90% (as MGnify90 is made), with HMM columns as coordinates.
+- **Limits:**
+  - domain columns only. Mates outside the domain join only through their pair, and cannot be placed beyond the domain without a gapped extension;
+  - insert-state residues need a small within-group alignment;
+  - at under about 3× depth a group's consensus is mostly single reads.
+- **Benchmark it against PenguiN or PLASS** (protein-guided and protein-level assemblers built for this) on the same family-binned reads. If one of them matches the simple pass, use it.
+- Below about 60% identity even the HMM placement is weak (fragment alignment: 78% of 36-column windows hit their family at `-E 10`). Treat those reads as family evidence, not variant evidence.
+
+### 6. A sequencing error model from the same hits
+
+Added 2026-12-02 at the user's request. The pfam mode of `~/Documents/sequencing-error-model` (`docs/pfam_mode_plan.md`) fits a library's error from its kfpfam hits, with no reference genome.
+
+**What it fits.**
+- **The stop anchor gives the level and shape.** In-frame stops inside a domain that the rest of the read still places (≥ 35 bits on one side) give the rate per base, ten of the twelve ops, and the shape over Q, position and mate.
+- **The locus mixture gives the op mix.** Reads sharing 12 bases each side are taken as one gene of one strain. Each substitution's rate is split as E + b × (1, ω, 0) for synonymous, missense and nonsense, with ω from alleles that recur. This adds `A>G` and `T>C`.
+
+**Status.**
+- P2 against seven genomes was a no-go for the combined fit. The stop anchor alone got the total within 15% in all seven, and missed 1–3 cells in four libraries, mostly `T>G`.
+- The redesign (stops for the level, locus for the mix) is P2b, with its rule agreed before any data.
+- Undosed rates are 2–8 × 10⁻⁴ per base, falling about 25-fold from Q 15–19 to Q ≥ 30.
+
+**What it gives SNV calling.**
+
+1. **Calibrated base qualities, which nothing else provides for a metagenome.**
+   - GATK's BQSR needs known variant sites to mask, and a metagenome has none. LoFreq and freebayes take reported Q at face value.
+   - The fitted E(op | Q, cycle, mate) recalibrates every base. Written back as qualities into the hand-off BAM, it reaches freebayes, LoFreq and inStrain with no change to them.
+   - The coding constraint stands in for BQSR's known sites. This is the plausibly novel part. sequencing-error-model's P5 novelty search is not done, so don't claim it yet.
+2. **A precision estimate for any SNV call set, with no truth.**
+   - Errors fall on synonymous, missense and nonsense changes in proportion to opportunity. Real variation in working genes has almost no nonsense.
+   - So the nonsense calls, scaled by nonsense opportunities against all opportunities, estimate how many calls are errors.
+   - It is the stop anchor applied to the calls instead of the reads.
+   - It is blind to reads mapped from a relative, whose genes are also intact. The identity floor and haplotypes guard against those (section 4).
+3. **Fewer columns for the expensive callers (the speed-up).**
+   - With E known per op and Q, each pileup column needs one binomial tail: is the alternative count above what error predicts at this depth and Q mix?
+   - Most columns are monomorphic plus error. Only those that pass go on as targets to freebayes and LoFreq (both take a region list), and to Floria and CliqueSNV.
+   - `call` could run this test itself on its nucleotide pileup. That would skip `MAP_CONSENSUS`, bwa-mem2 and the BAM for substitutions; indels still need the re-map.
+   - It needs `call` to keep counts per (column, allele, Q bin), not only summed weights.
+   - This saves caller time, not DIAMOND's (2–158 CPU-h a library), which stays the largest cost.
+4. **Haplotypes for the de novo route (section 5b), DADA2-style.**
+   - DADA2 learns amplicon error rates from the data, then splits reads into true sequences and errors by an abundance test.
+   - The HMM columns make a protein-coding shotgun family look like an amplicon: a fixed frame with known layout.
+   - With the fitted E, the greedy pass of section 5b becomes a divisive partition per family. A read starts a new group only when its differences are too many for E to explain, rather than at a fixed 90%.
+   - The locus construct (identical flanks) is already a micro-haplotype, and ω is the sample's pN/pS that the SNV report wants anyway.
+
+**Caveats.**
+- `A>G` and `T>C` are invisible to stops and come only from the locus mixture. These transitions are also the commonest real SNVs, so they carry the most risk.
+- The locus mixture biases E upwards, because ω from recurring alleles is lower than the true ω.
+- **The hits may not be reusable as they are.** The stop anchor needs hits below GA (kfpfam Mode A, HMMER E ≤ 1000), on ORFs split around stops. A GA-only hit table loses about half the errors (sequencing-error-model §3.2). Check whether the pipeline's kfpfam output keeps sub-GA hits before calling this free.
+- At 2–8 × 10⁻⁴ per base, sequencing error matters for variants under about 5% frequency, or at high depth. Above that, most false SNVs in metagenomes come from reads mapped from relatives, which the error model does not see. The Zymo pileup's 10% false variants were from substitution-only strains, and their cause is not yet diagnosed.
+- Yield: about 1.5 M reads fix the total rate to 5%, and about 10 M fix each op to 10%. Most libraries here (9–63 M pairs) are enough.
+
+### 7. Decisions for the user
+
+1. **Reference per study:** the union of the study's called representatives for every sample (recommended), or each sample's own representatives plus a liftover.
+2. **Variant key:** (representative, position) as primary; (Pfam, HMM column) where in a domain; a study group column when representatives are merged. Codon position for nucleotide sites.
+3. **Mapping:** multiple mappings with soft EM weights. Components are tree-index layer groups or representatives sharing reads, not families.
+4. **Identity floor for SNV pileups:** about 0.90. Reads below it go to the widen-then-de-novo route.
+5. **MSA:** of the representatives within a group only. No read MSA; re-map to the consensus instead.
+6. **De novo route:** build the HMM-column clustering, or start with PenguiN.
+7. **Error model:** wait for sequencing-error-model's P2b verdict before relying on it, or use the stop anchor alone now (within 15% in 7 of 7) for the column pre-screen and recalibration, which tolerate that error.
+
+### 8. Measurements to make first
+
+1. **False SNVs on the Zymo mocks.** Each Zymo species is one strain. Against the Zymo genomes' own proteins (lookup-truth's genes), nearly every SNV is false. Against MGnify representatives, true differences are fixed (frequency near 1), so variants at intermediate frequency are false. This sets the baseline false-SNV rate per identity floor (0.7, 0.8, 0.9, 0.95), with and without the EM and multiple mappings. Needs DIAMOND rerun with `call`'s columns on the first 2 M pairs (the lookup-map runs, about 0.2–0.6 CPU-h each).
+2. **Recall of known strain variants.** `spike.py simulate` strains at 95–99%, compared with and without the EM, and best-hit versus multiple mappings.
+3. **Reach of widening.** The share of mates crossing 0.9 after LOOKUP_EXPAND or a second lookup pass, on soil and freshwater.
+4. **Two references against one.** Map one Zymo library to two references that pick different representatives of the same groups. Compare variants after the liftover (levels 2–3) with mapping to the union. This checks that the liftover reproduces the shared-reference result.
+5. **The error model's use.** On the Zymo libraries (P2's truth is the same genomes):
+   - false SNVs with reported Q against recalibrated Q;
+   - the share of columns that pass the binomial pre-screen, and the variants it loses;
+   - whether the nonsense-scaled precision estimate matches the truth's.
+   First check which kfpfam hits the pipeline keeps (below GA or not).
+
 ## Progress log
 
 - **Test case sized (2026-11-06).** The tables under "What is measured so far". Scripts were scratch only, so phase 0 still has to write them into the repo.
@@ -998,3 +1187,15 @@ Every shape is above .998 at 90% identity, so the choice only matters for reads 
   Golomb 1.0 / .96 (31 CPU-s, the weight-4 keys' many positions), the two rulers 1.0 / .92 (9 CPU-s), k5 .99 / .75
   (5 CPU-s), k6 .94 / .46 (4 CPU-s). Index 20–276 MB; k6's is mostly its 20^6 key table. DIAMOND was not run here
   (Colima down): Codon compares. Expect weight 4 to be masked whole at 1 G residues (~7,000 positions a key).
+- 2026-12-02: **Variants from the mapped reads, explored** at the user's request (section of that name; nothing built).
+  - Most reads fit MGnify90 groups in Zymo and gut samples (.87–.94 of aligned mates at ≥ 90%), but under half do in soil and freshwater (.43, .28).
+  - The lookup-map DIAMOND lines lack the columns `call` needs (qstart qend sstart send qframe).
+  - Proposed:
+    - one union reference per study;
+    - variants keyed by (representative, position) and (Pfam, HMM column). The bundle's CIGARs already map domain residues to columns;
+    - an MSA only of representatives within a group;
+    - multiple mappings with soft EM weights over small components;
+    - an identity floor of about 0.9;
+    - HMM-column clustering for reads below it, benchmarked against PenguiN.
+  - Measurements first: false SNVs on Zymo, strain recall on simulated strains.
+  - Added the same day: sequencing-error-model's pfam fit (stop anchor plus locus mixture) as calibrated qualities, a truth-free precision estimate from nonsense calls, a binomial pre-screen of pileup columns (the speed-up), and DADA2-style partitioning for the de novo route.
