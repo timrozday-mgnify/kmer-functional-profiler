@@ -803,6 +803,7 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
     let cpu: [AtomicU64; 4] = Default::default();
     // reads searched, and rows they took to the column and banded scores
     let rows: [AtomicU64; 3] = Default::default();
+    let expand: Option<i16> = std::env::var("LOOKUP_EXPAND").ok().map(|x| x.parse().unwrap());
     let ns = |t: Instant| t.elapsed().as_nanos() as u64;
     // LOOKUP_TRACE: lines `qid<TAB>unit,unit...` (the truth's clusters); where each unit falls out goes to
     // LOOKUP_TRACE_OUT (TRACE_HEADER). For diagnosis only: it decodes the truth's members whether kept or not.
@@ -822,7 +823,10 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
             let mut first: std::collections::HashMap<(u16, &[(u8, u16)], &[u8]), usize> = Default::default();
             let dup: Vec<usize> = qs.iter().enumerate()
                 .map(|(j, q)| *first.entry((q.hmm_from, &q.ops[..], &q.seq[..])).or_insert(j)).collect();
-            let uq: Vec<usize> = (0..qs.len()).filter(|&j| dup[j] == j).collect();
+            let mut uq: Vec<usize> = (0..qs.len()).filter(|&j| dup[j] == j).collect();
+            // by first column, so a batch's reads share columns, and the first stage's tiles of them stay in cache
+            // (10% less first-stage CPU on the devset)
+            uq.sort_by_key(|&j| (qs[j].hmm_from, j));
             (uq, dup)
         };
         let Some(x) = index.iter().find(|x| x[0] == acc as u64) else { continue }; // a family with no row in the index
@@ -925,7 +929,12 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                     }).collect();
                     let mut members_t = 0;
                     if !lay.clusters.is_empty() {
-                        let mut us: Vec<u64> = keep.iter().map(|&r| rep_acc(r as usize)).collect();
+                        // LOOKUP_EXPAND d: only the clusters whose representative's column score is within d of the
+                        // read's best representative's (experimental; unset: every kept cluster. Devset, SRR32629731:
+                        // d 60 11% less CPU for 0.001 of read_right, d 20 26% for 0.02)
+                        let top = v.iter().map(|x| x.0).max().unwrap_or(0);
+                        let mut us: Vec<u64> = v.iter().filter(|x| expand.is_none_or(|d| x.0 >= top.saturating_sub(d)))
+                            .map(|x| rep_acc(x.1)).collect();
                         us.sort_unstable();
                         us.dedup();
                         for u in us {
