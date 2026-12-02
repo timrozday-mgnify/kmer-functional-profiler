@@ -14,6 +14,7 @@
 #   RESULTS     the arm's results: <sample>/function-summary/pfam/<sample>_pfam_{lookup.reads,alignments}.parquet
 #   BUNDLE=../lookup-index/results/bundle   TRUTH=../lookup-truth/results (lookup-truth run first)
 #   BUDGET_GB=20  MAX_FAMILY_GB=2   rows.bin's size, and the largest family taken (PF00005 is far over)
+#   LARGEST=5   the largest truth families under MAX_FAMILY_GB, taken first (time and ties); then by reads a byte
 #   SAMPLES='ERR2984773 ...'   the six Zymo runs by default: with truth
 #   EXTRA='ERR5866877 ...'     other samples (no truth): alignments and the full run's calls only
 #   WORK=<raw-reads work dir>  optional: the PFAM_LOOKUP tasks' logs (bundle-query's stage timers)
@@ -43,7 +44,7 @@ for s in $SAMPLES $EXTRA; do [[ -s $(aln "$s") ]] || { echo "no $(aln "$s")" >&2
 if [[ ! -s $out/families.txt ]]; then
     as=() && for s in $SAMPLES $EXTRA; do as+=("$(aln "$s")"); done
     $PY "$L/devset.py" pick --bundle-families "$BUNDLE/families.tsv" --truth "$TRUTH"/truth/{std,d6331}.domains.parquet \
-        --alignments "${as[@]}" --budget-gb "${BUDGET_GB:-20}" --max-family-gb "${MAX_FAMILY_GB:-2}" --out "$out/families"
+        --alignments "${as[@]}" --budget-gb "${BUDGET_GB:-20}" --max-family-gb "${MAX_FAMILY_GB:-2}" --largest "${LARGEST:-5}" --out "$out/families"
 fi
 [[ -s $out/bundle/manifest.json ]] || { rm -rf "$out/bundle"
     $PY "$L/bundle.py" subset --bundle "$BUNDLE" --families "$out/families.txt" --out "$out/bundle"; }
