@@ -638,6 +638,11 @@ pub fn build(out: &Path, t: f32) {
 
 /// Reads to a batch of the first stage (`scan_batch`).
 const BATCH: usize = 16;
+/// LOOKUP_TRACE_OUT's columns: a traced read and unit; whether the unit has a representative row in the family;
+/// whether the first stage kept it; the unit's best column score over its rows, the read's best, the cut, and
+/// how many rows beat the unit's; the unit's best banded score (-1: no shared residue), the read's best; whether
+/// the unit is among the tied best.
+const TRACE_HEADER: &str = "qid\tunit\tfound\tkept\tcol\tcol_best\tcut\tcol_rank\tband\tband_best\ttied\n";
 
 /// Asks for the cache line at `p` ahead of its use: the column scores read rows at random places.
 #[inline(always)]
@@ -659,15 +664,16 @@ struct Shared(*mut u8);
 unsafe impl Sync for Shared {}
 
 /// A read's call after the tie-break: the cluster named, its posterior, and every cluster with at least `cand()` of
-/// the read, most likely first.
+/// the named cluster's posterior (the named one too), most likely first.
 #[derive(Debug, PartialEq)]
 pub struct Resolved {
     pub unit: u64,
     pub share: f64,
     pub cands: Vec<u64>,
 }
-/// Posterior a cluster needs to be listed as one of a read's candidates: 0.1, or `LOOKUP_CAND` (0 lists every tied
-/// cluster, as a truth set wants).
+/// Share of the named cluster's posterior a cluster needs to be listed as one of a read's candidates: 0.1, or
+/// `LOOKUP_CAND` (0 lists every tied cluster, as a truth set wants). Relative, so an even tie of many lists them all:
+/// with 0.1 of the read, a tie of 30 listed none (devset, 2026-12-02).
 fn cand() -> f64 {
     std::env::var("LOOKUP_CAND").ok().and_then(|x| x.parse().ok()).unwrap_or(0.1)
 }
@@ -723,7 +729,8 @@ pub fn resolve(sets: &[Vec<u64>]) -> Vec<Resolved> {
         let post: Vec<f64> = i.iter().map(|&u| if z > 0.0 { pi[u as usize] / z } else { 1.0 / i.len() as f64 }).collect();
         // the first of the highest, so an exact tie names what the hash order named before
         let best = (0..s.len()).fold(None, |b: Option<usize>, j| match b { Some(b) if post[b] >= post[j] => Some(b), _ => Some(j) });
-        let mut c: Vec<usize> = (0..s.len()).filter(|&j| post[j] >= min).collect();
+        let floor = best.map_or(0.0, |b| min * post[b]);
+        let mut c: Vec<usize> = (0..s.len()).filter(|&j| post[j] >= floor).collect();
         c.sort_by(|&a, &b| post[b].total_cmp(&post[a]).then(a.cmp(&b)));
         match best {
             Some(b) => Resolved { unit: s[b], share: post[b], cands: c.iter().map(|&j| s[j]).collect() },
@@ -754,6 +761,15 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
     // reads searched, and rows they took to the column and banded scores
     let rows: [AtomicU64; 3] = Default::default();
     let ns = |t: Instant| t.elapsed().as_nanos() as u64;
+    // LOOKUP_TRACE: lines `qid<TAB>unit,unit...` (the truth's clusters); where each unit falls out goes to
+    // LOOKUP_TRACE_OUT (TRACE_HEADER). For diagnosis only: it decodes the truth's members whether kept or not.
+    let trace: std::collections::HashMap<u64, Vec<u64>> = std::env::var("LOOKUP_TRACE").map_or_else(|_| Default::default(), |p| {
+        std::fs::read_to_string(p).unwrap().lines().map(|l| {
+            let (q, us) = l.split_once('\t').expect("LOOKUP_TRACE: qid<TAB>units");
+            (q.parse().unwrap(), us.split(',').map(|u| u.parse().unwrap()).collect())
+        }).collect()
+    });
+    let traced = Mutex::new(String::from(TRACE_HEADER));
     while let Some(acc) = i.u32() {
         let (len, n, _) = (i.u32().unwrap() as usize, i.u32().unwrap() as usize, i.u32().unwrap());
         let qs: Vec<Row> = (0..n).map(|_| i.row(0).expect("the queries end inside a family")).collect();
@@ -806,6 +822,20 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
             &cluster(k).0[j - lay.clusters[k].first]
         };
         let row_of = |r: usize| if r < nr { &reps[r] } else { member(r - nr) };
+        // the traced units' representatives, and the rows of their clusters (representative first)
+        let rep_of: std::collections::HashMap<u64, usize> = if qs.iter().any(|q| trace.contains_key(&q.acc)) {
+            reps.iter().enumerate().map(|(r, x)| (x.acc, r)).collect()
+        } else {
+            Default::default()
+        };
+        let unit_rows = |r: usize| -> Vec<usize> {
+            let mut v = vec![r];
+            if let Ok(k) = lay.clusters.binary_search_by_key(&reps[r].acc, |c| c.acc) {
+                cluster(k);
+                v.extend((0..lay.clusters[k].n).map(|t| nr + lay.clusters[k].first + t));
+            }
+            v
+        };
         let t2 = Instant::now();
         let lines = Mutex::new(vec![]);
         let next = AtomicUsize::new(0);
@@ -864,16 +894,21 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                     cpu[2].fetch_add(ns(t).saturating_sub(members_t), Relaxed);
                     let t = Instant::now();
                     let mut best: (i16, Vec<usize>) = (0, vec![]);
-                    for &(_, r) in v.iter().take_while(|x| x.0 >= cut) {
+                    // the banded score of row r: on the diagonal of the read's median offset to the row on shared
+                    // residues; None with no shared residue
+                    let mut band = |r: usize| -> Option<i16> {
                         let rw = row_of(r);
                         rw.columns_into(&mut x, &mut tp).unwrap();
                         let mut d: Vec<i32> = cols.iter().filter(|&&c| x[c] == row[c]).map(|&c| tp[c] as i32 - pos[c] as i32).collect();
                         d.sort_unstable();
-                        let Some(&d) = d.get(d.len() / 2) else { continue };
+                        let &d = d.get(d.len() / 2)?;
                         let tt = &rw.seq;
                         let a = (d - 8).clamp(0, tt.len() as i32);
                         let e = (q.seq.len() as i32 + d + 8).clamp(a, tt.len() as i32);
-                        let sc = sw::score(&q.seq, &tt[a as usize..e as usize], &bl, Some((d - 8 - a, d + 8 - a)), &mut buf);
+                        Some(sw::score(&q.seq, &tt[a as usize..e as usize], &bl, Some((d - 8 - a, d + 8 - a)), &mut buf))
+                    };
+                    for &(_, r) in v.iter().take_while(|x| x.0 >= cut) {
+                        let Some(sc) = band(r) else { continue };
                         if sc > best.0 {
                             best = (sc, vec![r]);
                         } else if sc == best.0 && sc > 0 {
@@ -881,6 +916,31 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                         }
                     }
                     cpu[3].fetch_add(ns(t), Relaxed);
+                    for &u in trace.get(&q.acc).into_iter().flatten() {
+                        let mut l = format!("{}\t{u}", q.acc);
+                        let Some(&ru) = rep_of.get(&u) else {
+                            writeln!(l, "\t0\t0\t\t\t\t\t\t\t0").unwrap();
+                            traced.lock().unwrap().push_str(&l);
+                            continue;
+                        };
+                        let rows = unit_rows(ru);
+                        let col = |j: usize| -> i16 {
+                            if j < nr {
+                                return col_score(&rm[j * len..(j + 1) * len]);
+                            }
+                            let m = j - nr;
+                            let k = lay.clusters.partition_point(|c| c.first + c.n <= m);
+                            let o = (m - lay.clusters[k].first) * len;
+                            col_score(&cluster(k).1[o..o + len])
+                        };
+                        let tc = rows.iter().map(|&j| col(j)).max().unwrap();
+                        let tb = rows.iter().filter_map(|&j| band(j)).max().unwrap_or(-1);
+                        writeln!(l, "\t1\t{}\t{tc}\t{}\t{cut}\t{}\t{tb}\t{}\t{}",
+                                 keep.iter().any(|&r| r as usize == ru) as u8, v.first().map_or(0, |x| x.0),
+                                 v.iter().filter(|x| x.0 > tc).count(), best.0,
+                                 best.1.iter().any(|r| rows.contains(r)) as u8).unwrap();
+                        traced.lock().unwrap().push_str(&l);
+                    }
                     let own: i32 = q.seq.iter().filter(|&&a| a < 20).map(|&a| bl[a as usize][a as usize] as i32).sum();
                     let mut tied: Vec<u64> = best.1.iter().map(|&r| row_of(r).unit()).collect();
                     tied.sort_unstable_by_key(|&u| (hash(u), u)); // an exact tie in posterior names the first
@@ -913,6 +973,9 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
         t_search += t2.elapsed().as_secs_f64();
     }
     std::fs::write(out, o).unwrap();
+    if let Ok(p) = std::env::var("LOOKUP_TRACE_OUT") {
+        std::fs::write(p, traced.into_inner().unwrap()).unwrap();
+    }
     let c: Vec<f64> = cpu.iter().map(|x| x.load(Relaxed) as f64 / 1e9).collect();
     let r: Vec<f64> = rows.iter().map(|x| x.load(Relaxed) as f64).collect();
     eprintln!("read {t_read:.2} s, decode {t_decode:.2} s, search {t_search:.2} s on {threads} threads; \
@@ -939,6 +1002,9 @@ mod tests {
         // no read of a cluster alone: the one in more sets takes them
         let r = resolve(&[vec![4, 5], vec![5, 6], vec![5]]);
         assert!(r.iter().all(|x| x.unit == 5 && x.share > 0.99), "{r:?}");
+        // an even tie of 30, under 0.1 of the read each: all listed, the named first
+        let r = resolve(&[(1..=30).collect::<Vec<u64>>()]);
+        assert_eq!((r[0].cands.len(), r[0].cands[0]), (30, r[0].unit), "{r:?}");
     }
     /// What reading gives back: members without their accessions.
     fn known(rows: &[Row]) -> Vec<Row> {

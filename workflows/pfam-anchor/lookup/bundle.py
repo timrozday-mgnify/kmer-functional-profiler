@@ -37,8 +37,8 @@ profile writes PREFIX.<scheme>.tsv (label, reads, mean similarity), PREFIX.reads
 alignment's call, weak ones too) and PREFIX.summary.json. A read counts once a scheme, for its
 best-scoring alignment; calls under --floor of the read's own score are dropped. Where several
 proteins tie for a read's best score, `protein` is the one bundle-query's EM over the family's reads
-gives the most of it (`share`); `proteins` lists every protein with 0.1 of the read or more, so a
-genuinely ambiguous read keeps them all.
+gives the most of it (`share`); `proteins` lists every protein with 0.1 of the named protein's
+share or more, so a genuinely ambiguous read keeps them all.
 """
 
 import argparse
@@ -578,7 +578,7 @@ def profile(a: argparse.Namespace) -> None:
     x = x.with_columns(
         protein=pl.when(pl.col("acc") > 0).then(mgyp(pl.col("acc"))),
         # the tie broken by abundance (bundle-query's EM over the family's reads), and every
-        # protein with 0.1 of the read or more: several where the read is genuinely ambiguous
+        # protein with 0.1 of the named one's share or more: several where the read is ambiguous
         proteins=pl.when(pl.col("acc") > 0).then(
             pl.col("cands").str.split(",").list.eval(mgyp(pl.element().cast(pl.Int64)))
         ),
@@ -628,7 +628,7 @@ def summarise(x: pl.DataFrame, m: dict, out: str, floor: float) -> None:
         "reads": reads,
         "reads_called": best.height,
         "reads_under_floor": reads - best.height,
-        # called reads whose tie the EM could not break: several proteins with 0.1 of it or more
+        # called reads whose tie the EM could not break: several proteins listed
         "reads_ambiguous": int((best["proteins"].list.len() > 1).sum())
         if "proteins" in best.columns
         else None,

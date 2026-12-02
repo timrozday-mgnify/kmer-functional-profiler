@@ -19,6 +19,9 @@ devset.py run --devset D --out RUN [--samples S...] [--k 2000 --second 1000 --ma
       and the score; RUN/S.domains.parquet per gene domain. --baseline scores the full run's calls
       (S.baseline.reads.parquet) instead, with no lookup. The watchdog kills a step past --max-gb.
       --max-family-gb G: only the families whose block is G GB or less (the baseline too).
+      --trace N: N reads on truth gene domains a sample traced through bundle-query:
+      RUN/S.trace.parquet (each read's outcome: right, tie_lost, or the stage its truth fell out
+      at) and trace_* shares in the summary.
 devset.py check
 """
 
@@ -115,25 +118,41 @@ TRUTH_OF |= {"SRR23926920": "d6331", "SRR32629731": "d6331"}
 TIMERS = re.compile(r"(\w[\w ]*?) ([\d.]+) s")
 
 
-def watched(cmd: list[str], log: Path, max_gb: float) -> dict:
-    """Run cmd, its stderr and stdout to log; kill its process group past max_gb of resident
-    memory (a laptop run with no cap crashed it). Wall, CPU and peak GB."""
+def footprint_gb(pgid: int) -> float:
+    """The memory of a process group as top's MEM (macOS's footprint: compressed and swapped pages
+    too, which ps's RSS leaves out: RSS read 4.6 GB when the footprint was 14 GB)."""
+    ps = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True).stdout
+    pids = [p for p, g in (x.split() for x in ps.splitlines()) if int(g) == pgid]
+    if not pids:
+        return 0.0
+    cmd = ["top", "-l", "1", "-stats", "pid,mem"] + [y for p in pids for y in ("-pid", p)]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()
+    unit = {"B": 2**-30, "K": 2**-20, "M": 2**-10, "G": 1.0, "T": 2**10}
+    total = 0.0
+    head = next((i for i, x in enumerate(out) if x.startswith("PID")), len(out))
+    for line in out[head + 1 :]:
+        m = re.fullmatch(r"\s*\d+\s+([\d.]+)([BKMGT])[+-]?\s*", line)
+        if m:
+            total += float(m[1]) * unit[m[2]]
+    return total
+
+
+def watched(cmd: list[str], log: Path, max_gb: float, env: dict | None = None) -> dict:
+    """Run cmd, its stderr and stdout to log; kill its process group past max_gb of memory
+    footprint (a laptop run with no cap crashed it). Wall, CPU and peak GB."""
     t0, peak = time.time(), 0.0
     c0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     with open(log, "w") as f:
-        child = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        child = subprocess.Popen(
+            cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, env=env
+        )
         while child.poll() is None:
-            ps = subprocess.run(["ps", "-A", "-o", "pgid=,rss="], capture_output=True, text=True)
-            kb = sum(
-                int(r)
-                for g, r in (x.split() for x in ps.stdout.splitlines())
-                if int(g) == child.pid
-            )
-            peak = max(peak, kb / 2**20)
+            peak = max(peak, footprint_gb(child.pid))
             if peak > max_gb:
                 os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
                 sys.exit(f"killed at {peak:.1f} GB (--max-gb {max_gb}); {log}")
-            time.sleep(0.5)
+            time.sleep(1)
     if child.returncode:
         sys.exit(f"exit {child.returncode}: {log}")
     c1 = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -162,6 +181,104 @@ def genes(d: Path, s: str) -> pl.DataFrame:
     return pl.read_parquet(p)
 
 
+STAGES = ["absent", "first_stage", "column_cut", "banded_lower", "tied"]
+
+
+def lookup(a, d: Path, s: str, allowed: list[str] | None, trace: pl.DataFrame | None) -> tuple:
+    """bundle.py profile on sample s (only `allowed` families if given; qids mapped back to the
+    devset's). trace: qid, units (comma-joined) for LOOKUP_TRACE. -> (row, reads path, trace)."""
+    aln, o, env = d / f"samples/{s}.alignments.parquet", a.out / s, dict(os.environ)
+    dqid = None
+    if allowed is not None:
+        x = pl.read_parquet(aln).with_row_index("dqid").filter(pl.col("pfam").is_in(allowed))
+        dqid = x["dqid"]
+        aln = a.out / f"{s}.input.parquet"
+        x.drop("dqid").write_parquet(aln)
+    if trace is not None:
+        t = (
+            trace
+            if dqid is None
+            else trace.join(
+                dqid.to_frame().with_row_index("iq"), left_on="qid", right_on="dqid"
+            ).select(qid="iq", units="units")
+        )
+        t.write_csv(f"{o}.trace.in", separator="\t", include_header=False, quote_style="never")
+        env |= {"LOOKUP_TRACE": f"{o}.trace.in", "LOOKUP_TRACE_OUT": f"{o}.trace.tsv"}
+    cmd = [sys.executable, str(HERE / "bundle.py"), "profile", "--bundle", str(d / "bundle")]
+    cmd += ["--parquet", str(aln), "--out", str(o)]
+    cmd += ["--k", str(a.k), "--second", str(a.second), "--margin", str(a.margin)]
+    cmd += ["--floor", str(a.floor), "--threads", str(a.threads)]
+    env["POLARS_MAX_THREADS"] = str(a.threads)
+    log = a.out / f"{s}.log"
+    row = watched(cmd, log, a.max_gb, env) | timers(log)
+    summary = json.loads(Path(f"{o}.summary.json").read_text())
+    row |= {k: v for k, v in summary.items() if isinstance(v, int)}
+    reads, traced = Path(f"{o}.reads.parquet"), None
+    if trace is not None:
+        traced = pl.read_csv(f"{o}.trace.tsv", separator="\t")
+    if dqid is not None:
+        r = pl.read_parquet(reads)
+        r.with_columns(qid=dqid.gather(r["qid"]).cast(r["qid"].dtype)).write_parquet(reads)
+        if traced is not None:
+            traced = traced.with_columns(qid=dqid.gather(traced["qid"]).cast(pl.Int64))
+        aln.unlink()
+    return row, reads, traced
+
+
+def sample_trace(
+    d: Path, s: str, rg: pl.DataFrame, truth, n: int, seed: int, allowed
+) -> pl.DataFrame:
+    """n reads on a truth gene domain, at random: qid, units (the domain's closest clusters)."""
+    sys.path.insert(0, str(HERE))
+    from zymo_truth import truth_sets
+
+    al = pl.read_parquet(d / f"samples/{s}.alignments.parquet", columns=["pfam"])
+    al = al.with_row_index("qid").with_columns(pl.col("qid").cast(pl.UInt32))
+    if allowed is not None:
+        al = al.filter(pl.col("pfam").is_in(allowed))
+    on = rg.join(al, on="qid").join(truth_sets(truth), on=["gene", "pfam"])
+    qs = on.select("qid").unique().sort("qid").sample(min(n, on["qid"].n_unique()), seed=seed)
+    return (
+        on.join(qs, on="qid")
+        .group_by("qid")
+        .agg(units=pl.col("protein").unique().sort().cast(pl.String).str.join(","))
+        .sort("qid")
+    )
+
+
+def stages(traced: pl.DataFrame, calls: pl.DataFrame) -> pl.DataFrame:
+    """Per traced read: the furthest stage any of its truth units reached (STAGES), and whether
+    the call is right (one of the units) or the units were tied and the EM named another."""
+    t = traced.with_columns(
+        stage=pl.when(pl.col("found") == 0)
+        .then(0)
+        .when(pl.col("kept") == 0)
+        .then(1)
+        .when(pl.col("col") < pl.col("cut"))
+        .then(2)
+        .when(pl.col("tied") == 0)
+        .then(3)
+        .otherwise(4)
+    )
+    per = t.group_by("qid").agg(
+        pl.col("stage").max(),
+        units=pl.col("unit"),
+        band_gap=(pl.col("band_best") - pl.col("band")).min(),
+        col_rank=pl.col("col_rank").min(),
+    )
+    c = calls.select(pl.col("qid").cast(pl.Int64), "protein")
+    per = per.with_columns(pl.col("qid").cast(pl.Int64)).join(c, on="qid", how="left")
+    right = pl.col("units").list.contains(pl.col("protein"))
+    return per.with_columns(
+        right=right.fill_null(False),
+        outcome=pl.when(right.fill_null(False))
+        .then(pl.lit("right"))
+        .when(pl.col("stage") == 4)
+        .then(pl.lit("tie_lost"))
+        .otherwise(pl.col("stage").replace_strict(dict(enumerate(STAGES)))),
+    )
+
+
 def run(a: argparse.Namespace) -> None:
     sys.path.insert(0, str(HERE))
     from zymo_lookup import best_calls
@@ -175,60 +292,43 @@ def run(a: argparse.Namespace) -> None:
     )
     keys = ("k", "second", "margin", "floor", "baseline", "max_family_gb")
     settings = {k: getattr(a, k) for k in keys}
-    fams = pl.read_csv(d / "bundle/families.tsv", separator="\t", has_header=False)
-    fams = fams.filter(pl.col("column_6") <= (a.max_family_gb or 1e3) * 1e9)
-    allowed = [f"PF{x:05d}" for x in fams["column_1"]]
     settings["cand"] = os.environ.get("LOOKUP_CAND", "")
+    allowed = None
+    if a.max_family_gb:
+        fams = pl.read_csv(d / "bundle/families.tsv", separator="\t", has_header=False)
+        fams = fams.filter(pl.col("column_6") <= a.max_family_gb * 1e9)
+        allowed = [f"PF{x:05d}" for x in fams["column_1"]]
     rows = []
     for s in samples:
         row = {"sample": s, **settings}
-        aln = d / f"samples/{s}.alignments.parquet"
+        has_truth = s in TRUTH_OF
+        truth = pl.read_parquet(d / f"truth/{TRUTH_OF[s]}.reads.parquet") if has_truth else None
+        rg = genes(d, s) if has_truth else None
         if a.baseline:
             reads = d / f"samples/{s}.baseline.reads.parquet"
-            if a.max_family_gb:
+            if allowed is not None:
                 x = pl.read_parquet(reads).filter(pl.col("pfam").is_in(allowed))
                 reads = a.out / f"{s}.baseline.reads.parquet"
                 x.write_parquet(reads)
         else:
-            o = a.out / s
-            if a.max_family_gb:  # the smaller families only; qids mapped back after
-                x = (
-                    pl.read_parquet(aln)
-                    .with_row_index("dqid")
-                    .filter(pl.col("pfam").is_in(allowed))
-                )
-                dqid = x["dqid"]
-                aln = a.out / f"{s}.input.parquet"
-                x.drop("dqid").write_parquet(aln)
-            cmd = [
-                sys.executable,
-                str(HERE / "bundle.py"),
-                "profile",
-                "--bundle",
-                str(d / "bundle"),
-            ]
-            cmd += ["--parquet", str(aln), "--out", str(o)]
-            cmd += ["--k", str(a.k), "--second", str(a.second), "--margin", str(a.margin)]
-            cmd += ["--floor", str(a.floor), "--threads", str(a.threads)]
-            os.environ["POLARS_MAX_THREADS"] = str(a.threads)
-            row |= watched(cmd, a.out / f"{s}.log", a.max_gb) | timers(a.out / f"{s}.log")
-            row |= {
-                k: v
-                for k, v in json.loads(Path(f"{o}.summary.json").read_text()).items()
-                if isinstance(v, int)
-            }
-            reads = Path(f"{o}.reads.parquet")
-            if a.max_family_gb:
-                r = pl.read_parquet(reads)
-                r = r.with_columns(qid=dqid.gather(r["qid"]).cast(r["qid"].dtype))
-                r.write_parquet(reads)
-                aln.unlink()
-        if s in TRUTH_OF:
+            tr = None
+            if a.trace and has_truth:
+                tr = sample_trace(d, s, rg, truth, a.trace, a.seed, allowed)
+            got, reads, traced = lookup(a, d, s, allowed, tr)
+            row |= got
+        if has_truth:
             calls = best_calls(reads, a.floor).with_columns(pl.col("qid").cast(pl.UInt32))
-            truth = pl.read_parquet(d / f"truth/{TRUTH_OF[s]}.reads.parquet")
-            per, out = score(calls, genes(d, s), truth)
+            per, out = score(calls, rg, truth)
             per.write_parquet(a.out / f"{s}.domains.parquet")
             row |= out
+            if not a.baseline and a.trace:
+                every = pl.read_parquet(reads).with_columns(
+                    protein=pl.col("protein").str.slice(4).cast(pl.Int64)
+                )
+                st = stages(traced, every)
+                st.write_parquet(a.out / f"{s}.trace.parquet")
+                n = st.group_by("outcome").len()
+                row |= {f"trace_{k}": v / st.height for k, v in n.iter_rows()}
         rows.append(row)
         print(json.dumps(row), file=sys.stderr)
     pl.DataFrame(rows, infer_schema_length=None).write_csv(
@@ -257,6 +357,26 @@ def check() -> None:
     # the largest truth family under the cap first: 1 (5 bytes), then 3, then 5
     c = choose(t, 9, 20, largest=1)
     assert c.filter("kept")["acc"].to_list() == [1, 3, 5], c
+    # traced reads: 1 right; 2 tied but named another; 3 its unit under the cut; 4 absent; 5's two
+    # units: one not kept, one beaten in the banded score (the furthest, banded_lower, counts)
+    tr = pl.DataFrame(
+        {
+            "qid": [1, 2, 3, 4, 5, 5],
+            "unit": [10, 20, 30, 40, 50, 51],
+            "found": [1, 1, 1, 0, 1, 1],
+            "kept": [1, 1, 1, 0, 0, 1],
+            "col": [90, 90, 10, None, 5, 80],
+            "cut": [50, 50, 50, None, 50, 50],
+            "band": [100, 100, 20, None, 0, 70],
+            "band_best": [100, 100, 100, None, 90, 90],
+            "col_rank": [0, 0, 9, None, 99, 3],
+            "tied": [1, 1, 0, 0, 0, 0],
+        }
+    )
+    calls = pl.DataFrame({"qid": [1, 2, 3, 4, 5], "protein": [10, 21, 31, None, 52]})
+    st = stages(tr, calls).sort("qid")
+    want = ["right", "tie_lost", "column_cut", "absent", "banded_lower"]
+    assert st["outcome"].to_list() == want, st
     print("ok")
 
 
@@ -287,6 +407,8 @@ def main() -> None:
     r.add_argument("--threads", type=int, default=4)
     r.add_argument("--max-gb", type=float, default=8)
     r.add_argument("--baseline", action="store_true")
+    r.add_argument("--trace", type=int, default=0, help="reads a sample traced (LOOKUP_TRACE)")
+    r.add_argument("--seed", type=int, default=0)
     r.add_argument("--max-family-gb", type=float, help="only families whose block is this or less")
     sub.add_parser("check")
     a = p.parse_args()
