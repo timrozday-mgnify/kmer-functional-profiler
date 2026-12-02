@@ -20,7 +20,7 @@
 //! All little-endian. Accessions fit 5 bytes: 1.1e12.
 use crate::cand::hash;
 use crate::data::*;
-use crate::scan::{kadane, scan_batch};
+use crate::scan::{kadane, kadane_rows, scan_batch};
 use crate::sw;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -721,20 +721,6 @@ const BATCH: usize = 16;
 /// the unit is among the tied best.
 const TRACE_HEADER: &str = "qid\tunit\tfound\tkept\tcol\tcol_best\tcut\tcol_rank\tband\tband_best\ttied\n";
 
-/// Asks for the cache line at `p` ahead of its use: the column scores read rows at random places.
-#[inline(always)]
-fn prefetch(p: *const u8) {
-    // SAFETY: a prefetch is a hint and never faults, whatever the address
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p as *const i8)
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly, preserves_flags))
-    }
-}
-const AHEAD: usize = 16; // rows prefetched ahead
 
 /// A pointer that threads may write through at places no other thread writes.
 struct Shared(*mut u8);
@@ -1028,15 +1014,16 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                     let t = Instant::now();
                     let cols: Vec<usize> = (0..len).filter(|&c| row[c] < 20).collect();
                     let col_score = |x: &[u8]| kadane(cols.iter().map(|&c| if x[c] < 21 { bl[row[c] as usize][x[c] as usize] } else { -4 }));
-                    // (column score, row): representatives, then the members of their clusters, a cluster at a time
-                    let (c0, c1) = (cols.first().copied().unwrap_or(0), cols.last().copied().unwrap_or(0));
-                    let mut v: Vec<(i16, usize)> = keep.iter().enumerate().map(|(i, &r)| {
-                        if let Some(&n) = keep.get(i + AHEAD) {
-                            prefetch(rm[n as usize * len + c0..].as_ptr());
-                            prefetch(rm[n as usize * len + c1..].as_ptr());
-                        }
-                        (col_score(&rm[r as usize * len..(r as usize + 1) * len]), r as usize)
-                    }).collect();
+                    // (column score, row): representatives, then the members of their clusters, sixteen rows at a time
+                    let prof: Vec<[i16; 32]> = cols.iter()
+                        .map(|&c| std::array::from_fn(|a| if a < 21 { bl[row[c] as usize][a] } else { -4 })).collect();
+                    let (mut sc, mut refs, mut ids): (Vec<i16>, Vec<&[u8]>, Vec<usize>) = (vec![], vec![], vec![]);
+                    for &r in &keep {
+                        refs.push(&rm[r as usize * len..(r as usize + 1) * len]);
+                        ids.push(r as usize);
+                    }
+                    kadane_rows(&prof, &cols, &refs, &mut sc);
+                    let mut v: Vec<(i16, usize)> = sc.iter().copied().zip(ids.iter().copied()).collect();
                     let mut members_t = 0;
                     if !lay.clusters.is_empty() {
                         // LOOKUP_EXPAND d: only the clusters whose representative's column score is within d of the
@@ -1047,23 +1034,38 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                             .map(|x| rep_acc(x.1)).collect();
                         us.sort_unstable();
                         us.dedup();
+                        (refs, ids, sc) = (vec![], vec![], vec![]);
                         for u in us {
                             if let Ok(k) = lay.clusters.binary_search_by_key(&u, |c| c.acc) {
                                 let tm = Instant::now();
                                 let codes = &cluster(k).1;
                                 members_t += ns(tm);
                                 let first = nr + lay.clusters[k].first;
-                                v.extend(codes.chunks(len).enumerate().map(|(t, x)| (col_score(x), first + t)));
+                                for (t, x) in codes.chunks(len).enumerate() {
+                                    refs.push(x);
+                                    ids.push(first + t);
+                                }
                             }
                         }
+                        kadane_rows(&prof, &cols, &refs, &mut sc);
+                        v.extend(sc.iter().copied().zip(ids.iter().copied()));
                     }
                     rows[0].fetch_add(1, Relaxed);
                     rows[1].fetch_add(v.len() as u64, Relaxed);
-                    v.sort_unstable_by(|a, b| b.cmp(a));
-                    let mut cut = v.get(second.min(v.len()).saturating_sub(1)).map_or(0, |x| x.0);
+                    // the cut: the SECOND-th best column score, raised to MARGIN under the best; only the rows at or
+                    // over it are sorted (a selection, not a sort of every row)
+                    let all = trace.contains_key(&q.acc).then(|| v.clone()); // the trace ranks the truth among all
+                    let mut cut = if v.is_empty() {
+                        0
+                    } else {
+                        let n = second.min(v.len()).max(1);
+                        v.select_nth_unstable_by(n - 1, |a, b| b.0.cmp(&a.0)).1 .0
+                    };
                     if margin > 0 {
-                        cut = cut.max(v.first().map_or(0, |x| x.0).saturating_sub(margin));
+                        cut = cut.max(v.iter().map(|x| x.0).max().unwrap_or(0).saturating_sub(margin));
                     }
+                    v.retain(|x| x.0 >= cut);
+                    v.sort_unstable_by(|a, b| b.cmp(a));
                     rows[2].fetch_add(v.iter().take_while(|x| x.0 >= cut).count() as u64, Relaxed);
                     cpu[2].fetch_add(ns(t).saturating_sub(members_t), Relaxed);
                     let t = Instant::now();
@@ -1120,7 +1122,7 @@ pub fn query(dir: &Path, queries: &Path, out: &Path, k: usize, second: usize, ma
                         let tb = rows.iter().filter_map(|&j| band(j)).max().unwrap_or(-1);
                         writeln!(l, "\t1\t{}\t{tc}\t{}\t{cut}\t{}\t{tb}\t{}\t{}",
                                  keep.iter().any(|&r| r as usize == ru) as u8, v.first().map_or(0, |x| x.0),
-                                 v.iter().filter(|x| x.0 > tc).count(), best.0,
+                                 all.as_ref().unwrap().iter().filter(|x| x.0 > tc).count(), best.0,
                                  best.1.iter().any(|r| rows.contains(r)) as u8).unwrap();
                         traced.lock().unwrap().push_str(&l);
                     }

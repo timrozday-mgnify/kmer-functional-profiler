@@ -20,6 +20,29 @@ pub fn kadane(it: impl Iterator<Item = i16>) -> i16 {
     best
 }
 
+/// `kadane` of many rows at once: row j's score is the best run of `prof[i][rows[j][cols[i]]]` over i. Sixteen rows
+/// go together, their running scores lanes of one vector, so the adds and maxima are SIMD and the rows' chains overlap;
+/// only the table lookups stay scalar. `prof[i]`: the score of each residue code (< 32) at the read's i-th column.
+pub fn kadane_rows(prof: &[[i16; 32]], cols: &[usize], rows: &[&[u8]], out: &mut Vec<i16>) {
+    const L: usize = 16;
+    // ponytail: the lookups stay scalar; NEON tbl in their place measured no faster (devset, 2026-12-02)
+    for ch in rows.chunks(L) {
+        let (mut cur, mut best) = ([0i16; L], [0i16; L]);
+        for (p, &c) in prof.iter().zip(cols) {
+            let mut s = [0i16; L];
+            for (x, r) in s.iter_mut().zip(ch) {
+                *x = p[(r[c] & 31) as usize];
+            }
+            for l in 0..L {
+                cur[l] = (cur[l] + s[l]).max(0);
+                best[l] = best[l].max(cur[l]);
+            }
+        }
+        out.extend_from_slice(&best[..ch.len()]);
+    }
+}
+
+
 /// Scores of every row: quarter bits of the residues that match. `cols`: (the column's bytes, residue, weight).
 pub fn score_rows(cols: &[(&[u8], u8, u16)], out: &mut [u16]) {
     out.fill(0);
@@ -303,6 +326,21 @@ impl Members {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kadane_rows_is_kadane() {
+        let bl = crate::data::blosum();
+        let len = 90;
+        let rnd = |n: usize, s: u64| -> Vec<u8> { (0..n).map(|k| (crate::cand::hash(s * 7919 + k as u64) % 22) as u8).collect() };
+        let read = rnd(len, 1);
+        let cols: Vec<usize> = (0..len).filter(|&c| read[c] < 20 && c % 3 != 0).collect();
+        let prof: Vec<[i16; 32]> = cols.iter().map(|&c| std::array::from_fn(|a| if a < 21 { bl[read[c] as usize][a] } else { -4 })).collect();
+        let rows: Vec<Vec<u8>> = (0..37).map(|j| rnd(len, 100 + j)).collect();
+        let refs: Vec<&[u8]> = rows.iter().map(|r| &r[..]).collect();
+        let mut got = vec![];
+        super::kadane_rows(&prof, &cols, &refs, &mut got);
+        let want: Vec<i16> = rows.iter().map(|x| super::kadane(cols.iter().map(|&c| if x[c] < 21 { bl[read[c] as usize][x[c] as usize] } else { -4 }))).collect();
+        assert_eq!(got, want);
+    }
     use super::*;
     #[test]
     fn scores_and_bar() {
