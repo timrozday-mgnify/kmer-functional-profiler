@@ -93,15 +93,26 @@ def tsv(path: Path, cols: list[str]) -> pl.DataFrame:
 
 
 def read_genes(a_tsv: Path) -> pl.DataFrame:
-    """qid -> genes: >= 95% identity over >= 95% of its residues, ties at the best score."""
-    a = tsv(a_tsv, A_COLS).filter(
+    """qid -> genes: >= 95% identity over >= 95% of its residues, ties at the best score. Streamed:
+    a sample's DIAMOND lines run to 100M."""
+    a = pl.scan_csv(
+        a_tsv,
+        separator="\t",
+        has_header=False,
+        new_columns=A_COLS,
+        raise_if_empty=False,
+        schema_overrides={"qid": pl.UInt32, "gene": pl.String},
+    ).filter(
         (pl.col("pident") >= 95)
         & ((pl.col("qend") - pl.col("qstart") + 1) >= 0.95 * pl.col("qlen"))
     )
+    best = a.group_by("qid").agg(top=pl.col("bits").max())
     return (
-        a.filter(pl.col("bits") == pl.col("bits").max().over("qid"))
-        .select(pl.col("qid").cast(pl.UInt32), "gene")
+        a.join(best, on="qid")
+        .filter(pl.col("bits") == pl.col("top"))
+        .select("qid", "gene")
         .unique()
+        .collect(engine="streaming")
     )
 
 

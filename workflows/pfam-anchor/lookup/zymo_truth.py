@@ -237,7 +237,11 @@ def score_cmd(a: argparse.Namespace) -> None:
     sys.path.insert(0, str(HERE))
     from zymo_lookup import read_genes
 
-    calls = pl.read_parquet(a.calls).with_columns(pl.col("protein").cast(pl.String))
+    cols = ["qid", "pfam", "protein", "proteins"]
+    calls = pl.read_parquet(
+        a.calls, columns=[c for c in cols if c in pl.read_parquet_schema(a.calls)]
+    )
+    calls = calls.with_columns(pl.col("protein").cast(pl.String))
     calls = calls.with_columns(protein=pl.col("protein").str.replace("^MGYP", "").cast(pl.Int64))
     truth = pl.concat([pl.read_parquet(t) for t in a.truth], how="diagonal_relaxed")
     cl = pl.read_parquet(a.classes) if a.classes and a.classes.exists() else None
