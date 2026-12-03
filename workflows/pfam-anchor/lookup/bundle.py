@@ -10,6 +10,9 @@
                     [--part I/N]   only the I-th of N runs of families, for merge
   bundle.py merge   --bundle DIR --parts PART.reads.parquet... --out PREFIX [--floor 0.4]
                     the parts into what one profile writes
+  bundle.py reference --reads S_pfam_lookup.reads.parquet... --release DIR --out-dir DIR
+                    [--floor 0.4]   each sample's mapping reference (kap map), in one scan of
+                    the release: DIR/<S>.faa
 
 A bundle:
   manifest.json   format, releases, flank, collapse, schemes, and each file's bytes and SHA-256
@@ -642,6 +645,75 @@ def merge(a: argparse.Namespace) -> None:
     summarise(x, m, a.out, a.floor)
 
 
+def reference_ids(reads: Path, floor: float) -> pl.Series:
+    """A sample's mapping reference (kap map's default): every candidate of a read called at or over
+    the floor, and every protein in a group with one (PREFIX.classes.parquet beside the reads), as
+    ints."""
+    cands = (
+        pl.scan_parquet(reads)
+        .filter(pl.col("proteins").is_not_null() & (pl.col("similarity") >= floor))
+        .select(pl.col("proteins").explode(empty_as_null=True))
+        .drop_nulls()
+        .unique()
+        .select(p=pl.col("proteins").str.slice(4).cast(pl.Int64))
+        .collect()
+    )
+    classes = Path(str(reads).removesuffix(".reads.parquet") + ".classes.parquet")
+    if not classes.exists():
+        return cands["p"]
+    eq = (
+        pl.read_parquet(classes)
+        .explode("equivalents", empty_as_null=True)
+        .drop_nulls()
+        .select(
+            p=pl.col("protein").str.slice(4).cast(pl.Int64),
+            e=pl.col("equivalents").str.slice(4).cast(pl.Int64),
+        )
+        .join(cands, on="p", how="semi")
+    )
+    return pl.concat([cands["p"], eq["e"]]).unique()
+
+
+def reference(a: argparse.Namespace) -> None:
+    """Each sample's mapping reference, OUT/<sample>.faa, from one scan of the release's
+    mgy_protein_sequences.parquet (its ids are spread over every row group, so one scan serves every
+    sample); OUT/<sample>.json: proteins wanted, written, residues."""
+    ids = {
+        p.name.removesuffix(".reads.parquet").removesuffix("_pfam_lookup"): reference_ids(
+            p, a.floor
+        )
+        for p in a.reads
+    }
+    a.out_dir.mkdir(parents=True, exist_ok=True)
+    wanted = pl.DataFrame({"protein_id": pl.concat(list(ids.values())).unique()})
+    cache = a.out_dir / "sequences.parquet"
+    src = (
+        a.release
+        if a.release.endswith(".parquet")
+        else f"{a.release}/mgy_protein_sequences.parquet"
+    )
+    (
+        pl.scan_parquet(src)
+        .select("protein_id", "sequence")
+        .join(wanted.lazy(), on="protein_id", how="semi")
+        .sink_parquet(cache)
+    )
+    seqs = pl.read_parquet(cache)
+    for name, s in ids.items():
+        x = seqs.join(pl.DataFrame({"protein_id": s}), on="protein_id").sort("protein_id")
+        with open(a.out_dir / f"{name}.faa", "w") as f:
+            for pid, seq in x.iter_rows():
+                f.write(f">{pid}\n{seq}\n")
+        info = {
+            "proteins": s.len(),
+            "written": x.height,
+            "residues": int(x["sequence"].str.len_bytes().sum()),
+        }
+        (a.out_dir / f"{name}.json").write_text(json.dumps(info) + "\n")
+        print(name, json.dumps(info), flush=True)
+    cache.unlink()
+
+
 def summarise(x: pl.DataFrame, m: dict, out: str, floor: float) -> None:
     """PREFIX.reads.parquet (every alignment's call), PREFIX.<scheme>.tsv, PREFIX.summary.json."""
     x.write_parquet(f"{out}.reads.parquet")
@@ -755,6 +827,14 @@ def main() -> None:
     )
     mg.add_argument("--out", required=True)
     mg.add_argument("--floor", type=float, default=0.4)
+    rf = sub.add_parser("reference")
+    rf.set_defaults(run=reference)
+    rf.add_argument("--reads", type=Path, nargs="+", required=True, help="PREFIX.reads.parquet")
+    rf.add_argument(
+        "--release", required=True, help="dir holding mgy_protein_sequences.parquet, or the file"
+    )
+    rf.add_argument("--out-dir", type=Path, required=True)
+    rf.add_argument("--floor", type=float, default=0.4)
     a = p.parse_args()
     a.run(a)
 
