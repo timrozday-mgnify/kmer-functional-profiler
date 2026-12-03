@@ -39,6 +39,7 @@ the other's hits, and the other's mates DIAMOND does not align.
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -62,11 +63,13 @@ BINS = [0, 40, 50, 60, 70, 80, 90, 95, 100.01]
 BTOP = re.compile(r"(\d+)|(..)")
 
 
-def mate_id(name: str) -> str:
+PAIR = r"^(\S*?)(?:/[12]|_[12])?(?:\s|$)"
+
+
+def pair_of(e: pl.Expr) -> pl.Expr:
     """A read's pair id: its first word less any /1 or /2, or _1 or _2 (the raw-reads pipeline's
     unmerged mates)."""
-    name = name.split()[0]
-    return name[:-2] if name[-2:] in ("/1", "/2", "_1", "_2") else name
+    return e.str.extract(PAIR, 1)
 
 
 def runs(btop: str) -> list[str]:
@@ -102,7 +105,7 @@ def called(path: Path, floor: float) -> pl.DataFrame:
         .sort("score", descending=True)
         .unique("read", keep="first")
         .with_columns(
-            pair=pl.col("read").map_elements(mate_id, return_dtype=pl.String),
+            pair=pair_of(pl.col("read")),
             protein=pl.col("protein").str.slice(4).cast(pl.Int64),
         )
     )
@@ -142,6 +145,9 @@ def release_seqs(release: str, ids: pl.Series, cache: Path, threads: int) -> pl.
         wanted = pl.DataFrame({"protein_id": ids.unique()})  # noqa: F841
         con = duckdb.connect()
         con.execute(f"SET threads = {threads}")
+        con.execute("SET preserve_insertion_order = false")
+        if mem := os.environ.get("SLURM_MEM_PER_NODE"):  # MB; DuckDB would take 80% of the node's
+            con.execute(f"SET memory_limit = '{int(mem) // 2}MB'")
         con.execute("SET temp_directory = 'duckdb_tmp'")
         if release.startswith("http"):
             con.execute("INSTALL httpfs; LOAD httpfs")
@@ -197,26 +203,34 @@ def equivalents(path: Path) -> pl.DataFrame:
     return pl.concat([own, c]).unique()
 
 
-def lookup_targets(reads: Path, floor: float) -> pl.DataFrame:
+def lookup_targets(reads: Path, floor: float, bucket: int = 0, buckets: int = 1) -> pl.DataFrame:
     """Each read the lookup called at or over the floor: read, pair, mate, protein (each candidate
-    as an int)."""
-    x = pl.read_parquet(reads, columns=["read", "similarity", "proteins"])
+    as an int); with `buckets`, only the pairs whose hash falls in `bucket`."""
+    x = (
+        pl.scan_parquet(reads)
+        .select("read", "similarity", "proteins")
+        .filter(pl.col("proteins").is_not_null() & (pl.col("similarity") >= floor))
+        .with_columns(pair=pair_of(pl.col("read")))
+    )
+    if buckets > 1:
+        x = x.filter(pl.col("pair").hash(seed=1) % buckets == bucket)
     return (
-        x.filter(pl.col("proteins").is_not_null() & (pl.col("similarity") >= floor))
-        .explode("proteins", empty_as_null=True)
+        x.explode("proteins", empty_as_null=True)
         .drop_nulls("proteins")
         .select(
             "read",
-            pair=pl.col("read").map_elements(mate_id, return_dtype=pl.String),
+            "pair",
             mate=pl.when(pl.col("read").str.ends_with("_2")).then(2).otherwise(1).cast(pl.Int8),
             protein=mgy(pl.col("proteins")),
         )
         .unique()
+        .collect()
     )
 
 
-def write_pairs(t: pl.DataFrame, out: Path) -> int:
-    """t: pair, protein -> PAIRS.tsv for seedmap's pairs mode; the pairs written."""
+def write_pairs(t: pl.DataFrame, out) -> int:
+    """t: pair, protein -> PAIRS.tsv (a path or an open file) for seedmap's pairs mode; the pairs
+    written."""
     g = t.group_by("pair").agg(pl.col("protein").unique().sort().cast(pl.String).str.join(","))
     g.sort("pair").write_csv(out, separator="\t", include_header=False)
     return g.height
@@ -226,53 +240,66 @@ def classes_of(reads: Path) -> Path:
     return Path(str(reads).removesuffix(".reads.parquet") + ".classes.parquet")
 
 
-def sample_targets(reads: Path, floor: float) -> tuple[pl.DataFrame, pl.Series, pl.Series]:
-    """A sample's pair, protein (every candidate and its equivalents), the lookup's reference
-    (every candidate) and that with the equivalents."""
+def sample_eq(reads: Path) -> pl.DataFrame:
     c = classes_of(reads)
-    eq = (
-        equivalents(c)
-        if c.exists()
-        else pl.DataFrame(schema={"protein": pl.Int64, "equivalent": pl.Int64})
+    if c.exists():
+        return equivalents(c)
+    return pl.DataFrame(schema={"protein": pl.Int64, "equivalent": pl.Int64})
+
+
+def sample_ids(reads: Path, floor: float, eq: pl.DataFrame) -> tuple[pl.Series, pl.Series]:
+    """The lookup's reference (every candidate) and that with the equivalents."""
+    reps = (
+        pl.scan_parquet(reads)
+        .filter(pl.col("proteins").is_not_null() & (pl.col("similarity") >= floor))
+        .select(protein=mgy(pl.col("proteins").explode()))
+        .drop_nulls()
+        .unique()
+        .collect()["protein"]
     )
-    t = lookup_targets(reads, floor)
-    reps = t["protein"].unique()
     full = pl.concat(
         [reps, eq.join(pl.DataFrame({"protein": reps}), on="protein")["equivalent"]]
     ).unique()
-    expanded = t.join(eq, on="protein", how="left").select(
-        "pair", protein=pl.coalesce("equivalent", "protein")
-    )
-    return expanded, reps, full
+    return reps, full
 
 
 def targets(a: argparse.Namespace) -> None:
     """The targeted mapper's inputs for each sample, from one scan of the release: DIR/<sample>/
     pairs.tsv (each called pair's candidates and their equivalents), reps.faa (the lookup's
-    reference: every candidate), full.faa (with their equivalents) and targets.json."""
-    per = {
-        p.name.removesuffix(".reads.parquet").removesuffix("_pfam_lookup"): (
-            p,
-            sample_targets(p, a.floor),
-        )
-        for p in a.reads
-    }
+    reference: every candidate), full.faa (with their equivalents) and targets.json. A sample's
+    pairs are expanded a bucket of them at a time (--buckets): classes reach thousands of
+    equivalents."""
+    name = lambda p: p.name.removesuffix(".reads.parquet").removesuffix("_pfam_lookup")  # noqa: E731
+    ids = {p: sample_ids(p, a.floor, sample_eq(p)) for p in a.reads}
     a.out_dir.mkdir(parents=True, exist_ok=True)
-    every = pl.concat([x[1][2] for x in per.values()])
+    every = pl.concat([full for _, full in ids.values()]).unique()
     seqs = release_seqs(a.release, every, a.out_dir / "targets.parquet", a.threads)
-    for name, (reads, (expanded, reps, full)) in per.items():
-        d = a.out_dir / name
+    for reads, (reps, full) in ids.items():
+        d = a.out_dir / name(reads)
         d.mkdir(exist_ok=True)
+        eq, called, pairs, rows = sample_eq(reads), 0, 0, 0
+        with open(d / "pairs.tsv", "w") as f:
+            for b in range(a.buckets):
+                t = lookup_targets(reads, a.floor, b, a.buckets)
+                called += t["read"].n_unique()
+                x = (
+                    t.join(eq, on="protein", how="left")
+                    .select("pair", protein=pl.coalesce("equivalent", "protein"))
+                    .unique()
+                )
+                del t
+                rows += x.height
+                pairs += write_pairs(x, f)
         info = {
             "lookup": str(reads),
-            "reads_called": lookup_targets(reads, a.floor)["read"].n_unique(),
-            "pairs": write_pairs(expanded, d / "pairs.tsv"),
-            "targets_per_pair": expanded.unique().height / max(expanded["pair"].n_unique(), 1),
+            "reads_called": called,
+            "pairs": pairs,
+            "targets_per_pair": rows / max(pairs, 1),
             "reps": write_faa(seqs, reps, d / "reps.faa"),
             "full": write_faa(seqs, full, d / "full.faa"),
         }
         (d / "targets.json").write_text(json.dumps(info, indent=1) + "\n")
-        print(name, json.dumps(info))
+        print(name(reads), json.dumps(info), flush=True)
 
 
 def tier2(a: argparse.Namespace) -> None:
@@ -280,7 +307,7 @@ def tier2(a: argparse.Namespace) -> None:
     equivalents."""
     eq = equivalents(a.classes)
     h = hits(a.lines).select(
-        pair=pl.col("qseqid").map_elements(mate_id, return_dtype=pl.String),
+        pair=pair_of(pl.col("qseqid")),
         protein=pl.col("sseqid").cast(pl.Int64),
     )
     x = h.join(eq, on="protein", how="left").select(
@@ -300,7 +327,7 @@ def covered(a: argparse.Namespace) -> None:
         .with_columns(pl.col("protein").cast(pl.Int64))
     )
     h = hits(a.full).with_columns(
-        pair=pl.col("qseqid").map_elements(mate_id, return_dtype=pl.String),
+        pair=pair_of(pl.col("qseqid")),
         sseqid=pl.col("sseqid").cast(pl.Int64),
     )
     best = h.sort("bitscore", descending=True).unique(["mate", "qseqid"], keep="first")
@@ -339,7 +366,7 @@ def best_lines(path: Path, mate: int) -> pl.DataFrame:
         .unique("qseqid", keep="first")
         .with_columns(
             mate=pl.lit(mate, pl.Int8),
-            pair=pl.col("qseqid").map_elements(mate_id, return_dtype=pl.String),
+            pair=pair_of(pl.col("qseqid")),
         )
     )
 
@@ -458,9 +485,7 @@ def gather(a: argparse.Namespace) -> None:
         .len()
     )
     weight = d.group_by("sseqid").agg(pl.col("share").sum())
-    d = d.with_columns(pair=pl.col("qseqid").map_elements(mate_id, return_dtype=pl.String)).join(
-        lookup, on="pair", how="left"
-    )
+    d = d.with_columns(pair=pair_of(pl.col("qseqid"))).join(lookup, on="pair", how="left")
     mates = d["m"].n_unique()
     on_called = d.filter(pl.col("lookup").is_not_null())
     out = {
@@ -532,8 +557,9 @@ def compare(a: argparse.Namespace) -> None:
 
 
 def check() -> None:
-    assert mate_id("ERR1.5/1 x") == "ERR1.5" and mate_id("ERR1.5 merged") == "ERR1.5"
-    assert mate_id("ERR1.5_2") == "ERR1.5"
+    names = ["ERR1.5/1 x", "ERR1.5 merged", "ERR1.5_2", "ERR1.5_12", "ERR1.5"]
+    got = pl.Series(names).to_frame("r").select(pair_of(pl.col("r")))["r"].to_list()
+    assert got == ["ERR1.5", "ERR1.5", "ERR1.5", "ERR1.5_12", "ERR1.5"], got
     assert runs("4AG3-K2") == ["11110111", "11"]
     assert runs("5\\A3") == ["11111", "111"]  # DIAMOND's frameshift ends the run
     assert seeded(["1101111"], SHAPES["k4"]) and not seeded(["1110111"], SHAPES["k4"])
@@ -606,6 +632,7 @@ def main() -> None:
     tg.add_argument("--out-dir", type=Path, required=True)
     tg.add_argument("--floor", type=float, default=0.4)
     tg.add_argument("--threads", type=int, default=8)
+    tg.add_argument("--buckets", type=int, default=16)
     t2 = sub.add_parser("tier2")
     t2.add_argument("--lines", type=Path, nargs="+", required=True)
     t2.add_argument("--classes", type=Path, required=True)

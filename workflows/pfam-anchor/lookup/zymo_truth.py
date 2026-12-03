@@ -133,6 +133,7 @@ def score(calls, rg, truth, unique=True, classes=None):
 
     sets = truth_sets(truth)
     domains_ = sets.group_by("gene", "pfam").agg(similarity=pl.col("similarity").max())
+    any_sets = sets.select("gene", "pfam", "protein")
     if "proteins" in calls.columns:  # the tie-break's candidates; without them, the call alone
         cand = (
             calls.select("qid", protein="proteins")
@@ -141,21 +142,19 @@ def score(calls, rg, truth, unique=True, classes=None):
             .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64))
         )
         if classes is not None and classes.height:
+            # a truth protein that is some class's equivalent counts as the class's listed
+            # member: the truth is small, a read's candidates times their equivalents is not
             eq = (
                 classes.select(
-                    p=pl.col("protein").str.slice(4).cast(pl.Int64),
-                    protein=pl.concat_list("protein", "equivalents"),
+                    rep=pl.col("protein").str.slice(4).cast(pl.Int64),
+                    protein=pl.col("equivalents"),
                 )
-                .explode("protein")
+                .explode("protein", empty_as_null=True)
+                .drop_nulls()
                 .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64))
             )
-            cand = pl.concat(
-                [
-                    cand,
-                    cand.join(eq, left_on="protein", right_on="p").select(
-                        "qid", protein="protein_right"
-                    ),
-                ]
+            any_sets = pl.concat(
+                [any_sets, any_sets.join(eq, on="protein").select("gene", "pfam", protein="rep")]
             ).unique()
     else:
         cand = calls.select("qid", "protein")
@@ -168,7 +167,7 @@ def score(calls, rg, truth, unique=True, classes=None):
     right_any = (
         on.select("qid", "gene", "pfam")
         .join(cand, on="qid")
-        .join(sets.select("gene", "pfam", "protein"), on=["gene", "pfam", "protein"], how="semi")
+        .join(any_sets, on=["gene", "pfam", "protein"], how="semi")
     )
     per = (
         on.group_by("gene", "pfam")
