@@ -8,6 +8,8 @@
 #
 # x86-64-v3 (AVX2): the scan's row loop vectorises; a node older than Haswell would stop at an
 # illegal instruction. The Python packages are the versions the repo's tests ran with.
+# polars[rt64]: 64-bit row indices, as the release's mgy_protein_sequences.parquet (5.7 G rows) is past
+# the default build's 2^32-1 (bundle.py reference).
 FROM rust:1.92-slim-bookworm AS build
 WORKDIR /src
 COPY rs/Cargo.toml rs/Cargo.lock rs/
@@ -19,7 +21,7 @@ FROM python:3.12-slim-bookworm
 # procps gives Nextflow its ps
 RUN apt-get update && apt-get install -y --no-install-recommends procps \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir polars==1.44.2 pyarrow==25.0.1 numpy==2.5.3
+    && pip install --no-cache-dir "polars[rt64]==1.44.2" pyarrow==25.0.1 numpy==2.5.3
 COPY --from=build /src/rs/target/release/lookup /usr/local/bin/lookup
 COPY bundle.py /opt/lookup/bundle.py
 ENV LOOKUP_BIN=/usr/local/bin/lookup PYTHONDONTWRITEBYTECODE=1
