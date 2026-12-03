@@ -1263,3 +1263,8 @@ Added 2026-12-02 at the user's request. The pfam mode of `~/Documents/sequencing
   - **Best-protein recovery is not yet measured fairly.**
     - Recovery of `diamond_full`'s best protein: `kap` .67–.94, `two_tier` .73–.95, `diamond_reps` .46–.96. Of the called mates, .51–.95 have `diamond_full`'s best among the pair's targets (`covered`).
     - All three are blind to ties: `diamond_full`'s top line is one of several equal-scoring equivalents. They need a tie-aware rerun (the other mapper's best score against `diamond_full`'s, and overlap with its set of tied best proteins) from the kept lines.
+- 2026-12-03: **kap map tier 2 fixed, to rerun** (1bcf580).
+  - Tier 2 aligns each mate only in the frames DIAMOND aligned it in at tier 1: `mapref.py tier2` writes per-mate frame masks and seedmap's pairs mode reads them. Expect about 6× less tier-2 CPU.
+  - Mates tier 2 does not align keep their tier-1 DIAMOND lines, so `two_tier` and `kap` should align what `diamond_reps` does.
+  - `compare` and `covered` are now tie-aware: a mapper's tied best (within 1 bit) against `diamond_full`'s tied best, and `diamond_full`'s own score of the mapper's pick over its best.
+  - `targeted.sh` on an existing directory reruns only seedmap's steps and the comparisons.
