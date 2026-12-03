@@ -593,37 +593,118 @@ def hits(paths: list[Path]) -> pl.DataFrame:
     )
 
 
-def compare_lines(d: pl.DataFrame, o: pl.DataFrame) -> dict:
-    mate = ["mate", "qseqid"]
-    dm, om = d.select(mate).unique(), o.select(mate).unique()
-    top = d.sort("bitscore", descending=True).unique(mate, keep="first").select(*mate, "sseqid")
-    both = dm.join(om, on=mate, how="semi").height
-    same = top.join(o.select(*mate, "sseqid"), on=[*mate, "sseqid"], how="semi").height
+def compare_counts(
+    d: pl.DataFrame | pl.LazyFrame, o: pl.DataFrame | pl.LazyFrame
+) -> tuple[dict, pl.Series]:
+    """DIAMOND's lines (d) against another mapper's (o), mate, qseqid, sseqid, bitscore each: the
+    counts of `compare_lines` and the picks' scores. Per-mate group-bys and joins on the streaming
+    engine, no sort or window over every line."""
+    m, d, o = ["mate", "qseqid"], d.lazy(), o.lazy()
+
+    def run(q: pl.LazyFrame) -> pl.DataFrame:
+        return q.collect(engine="streaming")
+
+    def best(x: pl.LazyFrame) -> pl.LazyFrame:
+        return x.group_by(m).agg(B=pl.col("bitscore").max())
+
+    def tied(x: pl.LazyFrame) -> pl.LazyFrame:
+        """each mate's lines within TIE of its best (equivalents score alike)"""
+        return x.join(best(x), on=m).filter(pl.col("bitscore") >= pl.col("B") - TIE)
+
+    dB, oB = run(best(d)), run(best(o))
+    both = dB.join(oB, on=m, how="semi").height
+    # DIAMOND's top line (the smallest protein of its best on a tie), among the other's proteins
+    top = d.join(dB.lazy(), on=m).filter(pl.col("bitscore") == pl.col("B"))
+    top = top.group_by(m).agg(pl.col("sseqid").min())
+    same = run(top.join(o.select(*m, "sseqid"), on=[*m, "sseqid"], how="semi")).height
     # tie-aware: DIAMOND's tied best set against the other's tied best picks, and DIAMOND's own
     # score of the other's best pick over DIAMOND's best (0 where DIAMOND has no line for it)
-    dt, opick = tied_best(d), tied_best(o).select(*mate, "sseqid")
-    tied = opick.join(dt, on=[*mate, "sseqid"], how="semi").select(mate).unique().height
-    pick = (
-        opick.join(d.select(*mate, "sseqid", "bitscore"), on=[*mate, "sseqid"], how="left")
-        .group_by(mate)
+    opick = tied(o).select(*m, "sseqid")
+    tie = run(
+        opick.join(tied(d).select(*m, "sseqid"), on=[*m, "sseqid"], how="semi").select(m).unique()
+    ).height
+    pick = run(
+        opick.join(d.select(*m, "sseqid", "bitscore"), on=[*m, "sseqid"], how="left")
+        .group_by(m)
         .agg(pl.col("bitscore").max().fill_null(0.0))
-        .join(dt.select(*mate, "B").unique(), on=mate)
-        .select(r=pl.col("bitscore") / pl.col("B"))["r"]
-    )
+        .join(dB.lazy(), on=m)
+        .select(r=pl.col("bitscore") / pl.col("B"))
+    )["r"]
+    counts = {
+        "diamond_mates": dB.height,
+        "other_mates": oB.height,
+        "both": both,
+        "same": same,
+        "tie": tie,
+        "other_only_mates": oB.join(dB, on=m, how="anti").height,
+    }
+    return counts, pick
+
+
+def summary(parts: list[tuple[dict, pl.Series]]) -> dict:
+    """`compare_counts` of each bucket of mates as one comparison."""
+    c = {k: sum(p[0][k] for p in parts) for k in parts[0][0]}
+    pick = pl.concat([p[1] for p in parts])
+    n = max(c["diamond_mates"], 1)
     return {
-        "diamond_mates": dm.height,
-        "other_mates": om.height,
-        "of_diamond_aligned": both / max(dm.height, 1),
-        "of_diamond_best_protein": same / max(dm.height, 1),
-        "of_diamond_best_tied": tied / max(dm.height, 1),
+        "diamond_mates": c["diamond_mates"],
+        "other_mates": c["other_mates"],
+        "of_diamond_aligned": c["both"] / n,
+        "of_diamond_best_protein": c["same"] / n,
+        "of_diamond_best_tied": c["tie"] / n,
         "pick_score_median": float(pick.median() or 0),
         "pick_score_95": float((pick >= 0.95).mean() or 0),
-        "other_only_mates": om.join(dm, on=mate, how="anti").height,
+        "other_only_mates": c["other_only_mates"],
     }
 
 
+def compare_lines(d: pl.DataFrame | pl.LazyFrame, o: pl.DataFrame | pl.LazyFrame) -> dict:
+    return summary([compare_counts(d, o)])
+
+
+def lean_hits(paths: list[Path], bucket: int = 0, buckets: int = 1) -> pl.LazyFrame:
+    """As `hits`, lazily and small (a library's tier 2 is hundreds of millions of lines; string
+    keys crashed Polars on ERR6785304 at 64 GB): the mate's name hashed, the protein an int, only
+    the mates whose hash falls in `bucket` of `buckets`."""
+    return pl.concat(
+        [
+            pl.scan_csv(
+                p,
+                separator="\t",
+                has_header=False,
+                new_columns=[f"c{i}" for i in range(ncols(p))],
+                schema_overrides={"c0": pl.String, "c1": pl.Int64},
+            )
+            .select(
+                mate=pl.lit(m, pl.Int8),
+                qseqid=pl.col("c0").hash(seed=1),
+                sseqid=pl.col("c1"),
+                bitscore=pl.col("c4" if ncols(p) == 6 else "c2").cast(pl.Float32),
+            )
+            .filter(pl.col("qseqid") % buckets == bucket)
+            for m, p in enumerate(paths, 1)
+            if Path(p).stat().st_size
+        ]
+        or [
+            pl.LazyFrame(
+                schema={
+                    "mate": pl.Int8,
+                    "qseqid": pl.UInt64,
+                    "sseqid": pl.Int64,
+                    "bitscore": pl.Float32,
+                }
+            )
+        ],
+    )
+
+
 def compare(a: argparse.Namespace) -> None:
-    out = {"name": a.name, **compare_lines(hits(a.diamond), hits(a.other))}
+    # a pass a bucket of mates: memory a bucket's lines, each file read once a pass
+    parts = [
+        compare_counts(lean_hits(a.diamond, b, a.buckets), lean_hits(a.other, b, a.buckets))
+        for b in range(a.buckets)
+    ]
+    out = {"name": a.name, **summary(parts)}
     Path(f"{a.out}.compare.json").write_text(json.dumps(out, indent=1) + "\n")
     print(json.dumps(out, indent=1))
 
@@ -698,6 +779,7 @@ def main() -> None:
     cm.add_argument("--diamond", type=Path, nargs="+", required=True)
     cm.add_argument("--other", type=Path, nargs="+", required=True)
     cm.add_argument("--name", required=True)
+    cm.add_argument("--buckets", type=int, default=8)
     cm.add_argument("--out", required=True)
     g = sub.add_parser("gather")
     g.add_argument("--reads", type=Path, required=True)
