@@ -443,4 +443,29 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         got.append(pl.read_parquet(d / f"q{b}.reads.parquet").sort("read").drop("qid").rows())
     assert got[0] == got[1] and got[0][0][-2] == "MGYP000000000101", got  # protein, then proteins
+
+    # reference: a protein whose sequence in the release is NUL bytes is left out and counted
+    r = d / "rf"
+    r.mkdir()
+    pl.DataFrame(
+        {
+            "proteins": [["MGYP000000000001", "MGYP000000000002"], ["MGYP000000000003"]],
+            "similarity": [0.9, 0.1],
+        }
+    ).write_parquet(r / "S_pfam_lookup.reads.parquet")
+    pl.DataFrame(
+        {"protein_id": [1, 2, 3], "sequence": ["MKV", "\x00\x00\x00", "MAA"]}
+    ).write_parquet(r / "rel.parquet")
+    run(
+        "reference",
+        "--reads",
+        r / "S_pfam_lookup.reads.parquet",
+        "--release",
+        r / "rel.parquet",
+        "--out-dir",
+        r / "out",
+    )
+    assert (r / "out/S.faa").read_text() == ">1\nMKV\n", (r / "out/S.faa").read_text()
+    info = json.loads((r / "out/S.json").read_text())
+    assert info == {"proteins": 2, "written": 1, "residues": 3, "nul_dropped": 1}, info
 print("all bundle tests pass")
