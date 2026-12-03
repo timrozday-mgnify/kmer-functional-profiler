@@ -1268,3 +1268,21 @@ Added 2026-12-02 at the user's request. The pfam mode of `~/Documents/sequencing
   - Mates tier 2 does not align keep their tier-1 DIAMOND lines, so `two_tier` and `kap` should align what `diamond_reps` does.
   - `compare` and `covered` are now tie-aware: a mapper's tied best (within 1 bit) against `diamond_full`'s tied best, and `diamond_full`'s own score of the mapper's pick over its best.
   - `targeted.sh` on an existing directory reruns only seedmap's steps and the comparisons.
+- 2026-12-03: **kap map rerun with the tier-2 fixes** (8 libraries complete; ERR5006025, SRR32629731 and SRR12479991 still running). Speed-up is CPU against `diamond_full` on the same 2 M pairs. "Tied" is the share of `diamond_full`'s mates where the mapper's tied best (within 1 bit) meets `diamond_full`'s tied best. "≥ .95" is the share where `diamond_full`'s own score of the mapper's pick is at least .95 of its best.
+
+  | Run | reps: speed-up / tied / ≥ .95 | two_tier | kap | called mates: tied of aligned |
+  |---|---|---|---|---|
+  | ERR2935805 | 1.83 / .986 / .994 | 1.53 / .986 / .993 | 2.48 / .983 / .991 | .98 |
+  | ERR2984773 | 1.84 / .951 / .976 | 1.52 / .933 / .967 | 2.37 / .907 / .952 | .89 |
+  | SRR12324253 | 1.53 / .970 / .985 | 1.24 / .930 / .965 | 2.83 / .880 / .935 | .84 |
+  | SRR12829160 | 2.05 / .956 / .975 | 1.71 / .938 / .965 | 2.84 / .911 / .951 | .90 |
+  | SRR23926920 | 2.79 / .909 / .956 | 1.85 / .876 / .937 | 3.30 / .833 / .910 | .81 |
+  | ERR6785304 (bird gut) | 2.36 / .923 / .964 | 1.96 / .924 / .961 | 3.62 / .894 / .948 | .87 |
+  | ERR5866877 (soil) | 1.47 / .946 / .976 | 1.40 / .929 / .966 | 2.60 / .875 / .938 | .82 |
+  | ERR4334731 (freshwater) | 1.34 / .960 / .984 | 1.29 / .938 / .972 | 1.90 / .898 / .954 | .82 |
+
+  - **The fixes worked.** `two_tier` and `kap` now align what `diamond_reps` does (.984–.996 of `diamond_full`'s mates). Tier 2 costs 0.1–0.9 CPU-h, about half of before.
+  - **Tier 2 adds nothing measurable.** Against `diamond_full`'s tied best, `two_tier` is level with or below `diamond_reps` (by up to 4 points). A representative usually ties its best equivalent on the read. Where tier 2 replaces DIAMOND's lines, seedmap's own scores (no composition statistics, X-drop ends) pick a different best. Its higher tie-blind `best_protein` only reflects listing more equivalents.
+  - **`kap` is the cheapest (1.9–3.6×) but the least exact:** tied .83–.98, ≥ .95 .91–.99. The loss is in the called pairs. Only .81–.98 of the called mates' picks are among `diamond_full`'s tied best, as the lookup's targets come from the domain alone.
+  - **`diamond_reps` (DIAMOND against the lookup's candidates, without equivalents) is the balance:** 1.3–2.8× cheaper, tied .91–.99, ≥ .95 .956–.994.
+  - Caveat: `diamond_full` is the reference here, not truth.
