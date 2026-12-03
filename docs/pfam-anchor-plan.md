@@ -1287,3 +1287,4 @@ Added 2026-12-02 at the user's request. The pfam mode of `~/Documents/sequencing
   - **`diamond_reps` (DIAMOND against the lookup's candidates, without equivalents) is the balance:** 1.3–2.8× cheaper, tied .91–.99, ≥ .95 .956–.994.
   - Caveat: `diamond_full` is the reference here, not truth.
 - 2026-12-03: **kap map default decided (user): DIAMOND (`blastx --sensitive -F 15 --top 10`) against all group members.** The reference is the lookup's candidates and their equivalents (`mapref.py targets`' `full.faa`). The speed-ups of the cheaper routes (reps alone 1.3–5.5×, `kap` 1.9–3.6×) were judged too small to trade for accuracy. Slides: cost reported as all members against reps.
+  - The last two libraries: reps alone agrees least where groups are largest. Aligned / tied / ≥ .95 against all members: ERR5006025 .985 / .891 / .947, SRR32629731 .951 / .792 / .897. This supports the all-members default. SRR12479991 is still running.
