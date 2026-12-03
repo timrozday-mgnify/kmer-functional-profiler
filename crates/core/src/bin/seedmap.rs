@@ -20,7 +20,8 @@
 //! The targeted mapper (kap map, docs/pfam-anchor-plan.md): no index and no search. PAIRS.tsv
 //! gives a pair id's targets (`pair \t protein,protein,...`, as `mapref.py targets` writes
 //! from the lookup's calls); both mates of the pair go to `seed_align` against each, in all six
-//! frames, and are written as above. Mates whose pair has no line, or that align to none of its
+//! frames, or with a third column `mask,mask` (six_frames' numbering as bits, a mask per reads
+//! file, as `mapref.py tier2` writes from tier 1's frames) in those alone, and are written as above. Mates whose pair has no line, or that align to none of its
 //! targets, go to OUT_PREFIX.rest.rN.fastq, for DIAMOND.
 //!
 //! Environment: RAYON_NUM_THREADS (default every CPU; seed_align reads it too), MAXOCC (a key with more positions is not used,
@@ -315,25 +316,51 @@ fn mate_id(name: &str) -> &str {
     }
 }
 
-/// PAIRS.tsv, `pair id \t protein,protein,...`: each pair's targets as reference indices
-/// (proteins not in the reference skipped).
-fn read_pairs(path: &str, r: &Reference) -> HashMap<String, Vec<u32>> {
+/// A pair's targets (reference indices) and, per reads file, the frames to align in (six_frames'
+/// numbering as bits; all six when the line gives none).
+#[derive(Default)]
+struct Targets {
+    proteins: Vec<u32>,
+    frames: Vec<u8>,
+}
+
+impl Targets {
+    fn frames(&self, file: usize) -> u8 {
+        self.frames.get(file).copied().unwrap_or(0x3F)
+    }
+}
+
+/// PAIRS.tsv, `pair id \t protein,protein,... [\t mask,mask]`: each pair's targets, and
+/// optionally a frame mask per reads file (tier 2: the frames tier 1 aligned each mate in; 0 is
+/// none). Proteins not in the reference are skipped; a pair's lines are merged.
+fn read_pairs(path: &str, r: &Reference) -> HashMap<String, Targets> {
     let ix: HashMap<&str, u32> = r
         .ids
         .iter()
         .enumerate()
         .map(|(i, s)| (s.as_str(), i as u32))
         .collect();
-    let mut out: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut out: HashMap<String, Targets> = HashMap::new();
     for line in BufReader::new(File::open(path).expect("PAIRS.tsv")).lines() {
         let line = line.unwrap();
-        let Some((key, prots)) = line.split_once('\t') else {
+        let mut f = line.split('\t');
+        let (Some(key), Some(prots)) = (f.next(), f.next()) else {
             continue;
         };
-        let v = out.entry(key.to_owned()).or_default();
-        v.extend(prots.split(',').filter_map(|p| ix.get(p.trim()).copied()));
-        v.sort_unstable();
-        v.dedup();
+        let t = out.entry(key.to_owned()).or_default();
+        t.proteins
+            .extend(prots.split(',').filter_map(|p| ix.get(p.trim()).copied()));
+        t.proteins.sort_unstable();
+        t.proteins.dedup();
+        if let Some(m) = f.next() {
+            for (i, x) in m.split(',').enumerate() {
+                let x: u8 = x.trim().parse().expect("a frame mask");
+                match t.frames.get_mut(i) {
+                    Some(y) => *y |= x,
+                    None => t.frames.push(x),
+                }
+            }
+        }
     }
     out
 }
@@ -459,11 +486,19 @@ fn main() {
                                 .map(|(name, dna, _)| {
                                     let fr = six_frames(dna, GeneticCode::Bacterial);
                                     let cs = match pairs {
-                                        // every frame against each of the pair's targets
-                                        Some(p) => p[mate_id(name)]
-                                            .iter()
-                                            .flat_map(|&t| (0..6u8).map(move |f| (f, t)))
-                                            .collect(),
+                                        // the pair's frames for this file against each of its targets
+                                        Some(p) => {
+                                            let t = &p[mate_id(name)];
+                                            let mask = t.frames(fi);
+                                            t.proteins
+                                                .iter()
+                                                .flat_map(|&p| {
+                                                    (0..6u8)
+                                                        .filter(move |f| mask >> f & 1 == 1)
+                                                        .map(move |f| (f, p))
+                                                })
+                                                .collect()
+                                        }
                                         None => {
                                             candidates(&fr, ix, r, c, maxocc, maxcand, &mut seeds)
                                         }
@@ -630,6 +665,22 @@ mod tests {
             assert_eq!(aa, fr[f as usize][1..], "frame {f}");
             assert_eq!(qf.unsigned_abs() as u8, f % 3 + 1);
         }
+    }
+
+    #[test]
+    fn pairs_merge_targets_and_frame_masks() {
+        let r = Reference {
+            ids: vec!["7".into(), "9".into()],
+            seq: b"ACDEFG".to_vec(),
+            bounds: vec![0, 3, 6],
+        };
+        let path = std::env::temp_dir().join(format!("seedmap-pairs-{}.tsv", std::process::id()));
+        std::fs::write(&path, "a\t9,7,5\t2,0\na\t7\t8,1\nb\t9\n").unwrap();
+        let p = read_pairs(path.to_str().unwrap(), &r);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(p["a"].proteins, vec![0, 1]); // 5 is not in the reference
+        assert_eq!((p["a"].frames(0), p["a"].frames(1)), (10, 1));
+        assert_eq!(p["b"].frames(1), 0x3F); // no masks: every frame
     }
 
     #[test]

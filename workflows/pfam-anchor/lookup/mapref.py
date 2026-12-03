@@ -302,23 +302,80 @@ def targets(a: argparse.Namespace) -> None:
         print(name(reads), json.dumps(info), flush=True)
 
 
+def frame_bit(qframe: pl.Expr) -> pl.Expr:
+    """DIAMOND's qframe (1..3, -1..-3) as a bit of seedmap's six_frames numbering (0-2 forward,
+    3-5 reverse)."""
+    f = pl.when(qframe > 0).then(qframe - 1).otherwise(2 - qframe)
+    return (pl.lit(2.0) ** f).cast(pl.Int64)
+
+
 def tier2(a: argparse.Namespace) -> None:
-    """Tier 2's PAIRS.tsv: each pair's proteins hit in tier 1 (DIAMOND against reps.faa) and their
-    equivalents."""
+    """Tier 2's PAIRS.tsv: each pair's proteins hit in tier 1 (DIAMOND against reps.faa, call's
+    columns) and their equivalents, then each mate's tier-1 frames as six-bit masks (`m1,m2`): a
+    mate is aligned in those frames only, and not at all without a tier-1 line."""
     eq = equivalents(a.classes)
-    h = hits(a.lines).select(
+    h = pl.concat(
+        [
+            pl.read_csv(
+                p,
+                separator="\t",
+                has_header=False,
+                columns=[0, 1, 7],
+                new_columns=["qseqid", "sseqid", "qframe"],
+                schema_overrides={"qseqid": pl.String, "sseqid": pl.Int64, "qframe": pl.Int64},
+                raise_if_empty=False,
+            ).with_columns(mate=pl.lit(m, pl.Int8))
+            for m, p in enumerate(a.lines, 1)
+        ]
+    ).select(
         pair=pair_of(pl.col("qseqid")),
-        protein=pl.col("sseqid").cast(pl.Int64),
+        protein="sseqid",
+        mate="mate",
+        bit=frame_bit(pl.col("qframe")),
     )
-    x = h.join(eq, on="protein", how="left").select(
-        "pair", protein=pl.coalesce("equivalent", "protein")
+    masks = (
+        h.select("pair", "mate", "bit")
+        .unique()
+        .group_by("pair")
+        .agg(*[pl.col("bit").filter(pl.col("mate") == m).sum().alias(f"m{m}") for m in (1, 2)])
     )
-    print(json.dumps({"pairs": write_pairs(x.unique(), a.out), "targets": x.unique().height}))
+    x = (
+        h.join(eq, on="protein", how="left")
+        .select("pair", protein=pl.coalesce("equivalent", "protein"))
+        .unique()
+        .group_by("pair")
+        .agg(pl.col("protein").sort().cast(pl.String).str.join(","))
+        .join(masks, on="pair")
+        .sort("pair")
+    )
+    x.select("pair", "protein", frames=pl.format("{},{}", "m1", "m2")).write_csv(
+        a.out, separator="\t", include_header=False
+    )
+    print(
+        json.dumps(
+            {
+                "pairs": x.height,
+                "targets": int(x["protein"].str.count_matches(",").sum()) + x.height,
+            }
+        )
+    )
+
+
+TIE = 1.0  # bits: lines this close to a mate's best are its tied best (equivalents score alike)
+
+
+def tied_best(d: pl.DataFrame) -> pl.DataFrame:
+    """mate, qseqid, sseqid of each mate's lines within TIE of its best, and that best (B)."""
+    m = ["mate", "qseqid"]
+    return d.with_columns(B=pl.col("bitscore").max().over(m)).filter(
+        pl.col("bitscore") >= pl.col("B") - TIE
+    )
 
 
 def covered(a: argparse.Namespace) -> None:
-    """For the mates the lookup called, and the other mates of called pairs: the share whose best
-    line from DIAMOND against the full reference is among the pair's targets (PAIRS.tsv)."""
+    """For the mates the lookup called, and the other mates of called pairs: the share with one of
+    their tied best lines (within TIE bits) from DIAMOND against the full reference among the pair's
+    targets (PAIRS.tsv)."""
     t = lookup_targets(a.reads, a.floor)
     p = pl.read_csv(a.pairs, separator="\t", has_header=False, new_columns=["pair", "protein"])
     p = (
@@ -331,7 +388,8 @@ def covered(a: argparse.Namespace) -> None:
         sseqid=pl.col("sseqid").cast(pl.Int64),
     )
     best = h.sort("bitscore", descending=True).unique(["mate", "qseqid"], keep="first")
-    ok = best.join(p, left_on=["pair", "sseqid"], right_on=["pair", "protein"], how="semi")
+    # any of the mate's tied best proteins among its pair's targets
+    ok = tied_best(h).join(p, left_on=["pair", "sseqid"], right_on=["pair", "protein"], how="semi")
     calledm = t.select("pair", "mate").unique()
     inp = best.join(p.select("pair").unique(), on="pair", how="semi")
     cm = inp.join(calledm, on=["pair", "mate"], how="semi")
@@ -541,11 +599,25 @@ def compare_lines(d: pl.DataFrame, o: pl.DataFrame) -> dict:
     top = d.sort("bitscore", descending=True).unique(mate, keep="first").select(*mate, "sseqid")
     both = dm.join(om, on=mate, how="semi").height
     same = top.join(o.select(*mate, "sseqid"), on=[*mate, "sseqid"], how="semi").height
+    # tie-aware: DIAMOND's tied best set against the other's tied best picks, and DIAMOND's own
+    # score of the other's best pick over DIAMOND's best (0 where DIAMOND has no line for it)
+    dt, opick = tied_best(d), tied_best(o).select(*mate, "sseqid")
+    tied = opick.join(dt, on=[*mate, "sseqid"], how="semi").select(mate).unique().height
+    pick = (
+        opick.join(d.select(*mate, "sseqid", "bitscore"), on=[*mate, "sseqid"], how="left")
+        .group_by(mate)
+        .agg(pl.col("bitscore").max().fill_null(0.0))
+        .join(dt.select(*mate, "B").unique(), on=mate)
+        .select(r=pl.col("bitscore") / pl.col("B"))["r"]
+    )
     return {
         "diamond_mates": dm.height,
         "other_mates": om.height,
         "of_diamond_aligned": both / max(dm.height, 1),
         "of_diamond_best_protein": same / max(dm.height, 1),
+        "of_diamond_best_tied": tied / max(dm.height, 1),
+        "pick_score_median": float(pick.median() or 0),
+        "pick_score_95": float((pick >= 0.95).mean() or 0),
         "other_only_mates": om.join(dm, on=mate, how="anti").height,
     }
 
@@ -579,6 +651,12 @@ def check() -> None:
         0.0,
         1,
     ), c
+    # a's pick p2 is 4 bits under p1 (not tied); DIAMOND scores it 46/50
+    assert c["of_diamond_best_tied"] == 0 and c["pick_score_median"] == 0.92, c
+    # p2 at 49.5 ties p1: the other's pick counts
+    d2 = d.with_columns(bitscore=pl.Series([50.0, 49.5, 40]))
+    c = compare_lines(d2, o.with_columns(mate=pl.lit(1, pl.Int8)))
+    assert c["of_diamond_best_tied"] == 0.5 and c["pick_score_95"] == 1.0, c
     # tier 2: a call-format line on protein 1 brings its equivalent 7; protein 3 has none
     import tempfile
 
@@ -588,10 +666,11 @@ def check() -> None:
             {"protein": ["MGYP000000000001"], "equivalents": [["MGYP000000000007"]]}
         ).write_parquet(cls)
         ln.write_text(
-            "R.1\t1\t50.0\t1\t90\t1\t30\t1\t30\t100.0\t30\nR.2\t3\t40.0\t1\t90\t1\t30\t1\t30\t100.0\t30\n"
+            "R.1\t1\t50.0\t1\t90\t1\t30\t1\t30\t100.0\t30\nR.2\t3\t40.0\t90\t1\t1\t30\t-2\t30\t100.0\t30\n"
         )
         tier2(argparse.Namespace(lines=[ln], classes=cls, out=out))
-        assert out.read_text() == "R.1\t1,7\nR.2\t3\n", out.read_text()
+        # R.1 in forward frame 1 (bit 0), R.2 in reverse frame 2 (seedmap's frame 4)
+        assert out.read_text() == "R.1\t1,7\t1,0\nR.2\t3\t16,0\n", out.read_text()
     print("ok")
 
 

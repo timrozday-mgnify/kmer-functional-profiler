@@ -10,7 +10,8 @@
 # assigned, and reps then members"). Four mappers, every one written in kfp-pileup call's columns:
 #   diamond_full  DIAMOND against full.faa (the lookup's candidates and their equivalents): the baseline
 #   diamond_reps  DIAMOND against reps.faa (the candidates alone)
-#   two_tier      diamond_reps, then each mate against its hits and their equivalents (seedmap pairs mode)
+#   two_tier      diamond_reps, then each mate against its hits and their equivalents (seedmap pairs mode), in
+#                 the frames DIAMOND aligned it in; DIAMOND's lines kept for mates tier 2 does not align
 #   kap           pairs the lookup called by seedmap pairs mode against their own targets, no search; the other
 #                 mates (pairs not called, and called mates that align to none of their targets) by DIAMOND
 #                 against reps.faa, then tier 2 as two_tier
@@ -20,9 +21,14 @@
 #   ../images/kfp-seedmap.tar (crates/core/Dockerfile.seedmap, from the commit that added pairs mode)
 # Read results/<RUN>/targeted/:
 #   targeted.tsv   a row a mapper: CPU-h, wall h, peak RSS GB (/usr/bin/time -v, every step), mates aligned, the share
-#                  of diamond_full's mates it aligns and of those with diamond_full's best protein among its hits
-#   covered.json   of the mates the lookup called, and the other mates of called pairs: the share whose diamond_full
-#                  best hit is among the pair's targets (what skipping the search on them can lose)
+#                  of diamond_full's mates it aligns, of those with diamond_full's top line among its hits
+#                  (best_protein), and tie-aware (mapref.py compare, TIE 1 bit): with one of its tied best
+#                  proteins among diamond_full's tied best (best_tied), and diamond_full's score of its best pick
+#                  over diamond_full's best (pick_score: median, share >= .95)
+#   covered.json   of the mates the lookup called, and the other mates of called pairs: the share with one of
+#                  diamond_full's tied best proteins among the pair's targets (what skipping the search can lose)
+# Tier 2's outputs are t2_* (from 2026-12-03: tier-1 frames, tier-1 lines kept); a directory from the first version
+# reruns only seedmap's steps and the comparisons, not DIAMOND.
 #   targets.json   pairs, targets a pair, the two references' sizes
 #   <mapper>.r{1,2}.tsv the lines (call's columns, then pident length for seedmap's)
 source ../common.sh
@@ -67,21 +73,26 @@ seedmap_pairs() {
 }
 diamond diamond_full full "$q1" "$q2"
 diamond diamond_reps reps "$q1" "$q2"
-# two_tier: every mate DIAMOND aligned to a candidate, against that candidate's equivalents
-[[ -s $out/tier2_all.pairs.tsv ]] || $PY "$MAPREF" tier2 --lines "$out"/diamond_reps.r[12].tsv --classes "$classes" \
-    --out "$out/tier2_all.pairs.tsv"
-seedmap_pairs tier2_all tier2_all.pairs.tsv "$q1" "$q2"
-# kap: the called pairs with no search; the rest by DIAMOND, then tier 2
+# two_tier: every mate DIAMOND aligned to a candidate, against that candidate's equivalents in its tier-1 frames
+[[ -s $out/t2_all.pairs.tsv ]] || $PY "$MAPREF" tier2 --lines "$out"/diamond_reps.r[12].tsv --classes "$classes" \
+    --out "$out/t2_all.pairs.tsv"
+seedmap_pairs t2_all t2_all.pairs.tsv "$q1" "$q2"
+# kap: the called pairs with no search; the rest by DIAMOND, then tier 2. called.rest.r*.fastq (the rest) are deleted
+# at the end: seedmap's called step runs again to remake them when tier 2 has not run on them
+[[ -s $out/t2_rest.time || -s $out/called.rest.r1.fastq ]] || rm -f "$out/called.time"
 seedmap_pairs called pairs.tsv "$q1" "$q2"
 diamond rest_reps reps "$o/called.rest.r1.fastq" "$o/called.rest.r2.fastq"
-[[ -s $out/tier2_rest.pairs.tsv ]] || $PY "$MAPREF" tier2 --lines "$out"/rest_reps.r[12].tsv --classes "$classes" \
-    --out "$out/tier2_rest.pairs.tsv"
-seedmap_pairs tier2_rest tier2_rest.pairs.tsv "$o/called.rest.r1.fastq" "$o/called.rest.r2.fastq"
+[[ -s $out/t2_rest.pairs.tsv ]] || $PY "$MAPREF" tier2 --lines "$out"/rest_reps.r[12].tsv --classes "$classes" \
+    --out "$out/t2_rest.pairs.tsv"
+seedmap_pairs t2_rest t2_rest.pairs.tsv "$o/called.rest.r1.fastq" "$o/called.rest.r2.fastq"
 rm -f "$out"/*.rest.r[12].fastq
+# tier 2's lines, then tier 1's for the mates tier 2 does not align (a mate's lines stay together, as call reads them)
+fallback() { awk -F'\t' 'NR == FNR { seen[$1]; print; next } !($1 in seen)' "$1" "$2"; }
 for m in 1 2; do
-    cp "$out/tier2_all.r$m.tsv" "$out/two_tier.r$m.tsv"
-    cat "$out/called.r$m.tsv" "$out/tier2_rest.r$m.tsv" > "$out/kap.r$m.tsv"
+    fallback "$out/t2_all.r$m.tsv" "$out/diamond_reps.r$m.tsv" > "$out/two_tier.r$m.tsv"
+    { cat "$out/called.r$m.tsv"; fallback "$out/t2_rest.r$m.tsv" "$out/rest_reps.r$m.tsv"; } > "$out/kap.r$m.tsv"
 done
+rm -f "$out"/tier2_*  # the first version's tier 2
 $PY "$MAPREF" covered --reads "$lookup" --pairs "$out/pairs.tsv" --full "$out"/diamond_full.r[12].tsv \
     --floor "${FLOOR:-0.4}" --out "$out/targeted"
 for n in diamond_reps two_tier kap called; do
@@ -105,7 +116,7 @@ def time(*names):
         rss = max([rss] + [int(x) / 2**20 for x in re.findall(r"Maximum resident set size \(kbytes\): (\d+)", t)])
     return {"cpu_h": cpu / 3600, "wall_h": wall / 3600, "peak_rss_gb": rss}
 steps = {"diamond_full": ["diamond_full"], "diamond_reps": ["diamond_reps"],
-         "two_tier": ["diamond_reps", "tier2_all"], "kap": ["called", "rest_reps", "tier2_rest"],
+         "two_tier": ["diamond_reps", "t2_all"], "kap": ["called", "rest_reps", "t2_rest"],
          "called": ["called"]}
 rows = []
 for n, s in steps.items():
@@ -115,6 +126,9 @@ for n, s in steps.items():
                  "mates_aligned": c["other_mates"] if c else full_mates,
                  "of_full_aligned": c["of_diamond_aligned"] if c else 1.0,
                  "of_full_best_protein": c["of_diamond_best_protein"] if c else 1.0,
+                 "of_full_best_tied": c["of_diamond_best_tied"] if c else 1.0,
+                 "pick_score_median": c["pick_score_median"] if c else 1.0,
+                 "pick_score_95": c["pick_score_95"] if c else 1.0,
                  "other_only_mates": c["other_only_mates"] if c else 0})
 pl.DataFrame(rows, infer_schema_length=None).write_csv(f"{out}/targeted.tsv", separator="\t", float_precision=4)
 PY
