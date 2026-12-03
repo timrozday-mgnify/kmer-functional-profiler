@@ -633,16 +633,33 @@ def merge(a: argparse.Namespace) -> None:
     """The parts of a profile (profile --part I/N, each its own PREFIX) into the profile one run
     would write."""
     m = manifest_of(a.bundle)
-    x = pl.concat([pl.read_parquet(p) for p in a.parts], how="vertical_relaxed").sort("qid")
+    out = f"{a.out}.reads.parquet"
+    # A part is a run of families and qid numbers the sample's alignments in family order, so each
+    # part holds one run of qids: sorted one at a time and written in that order, they are the whole
+    # sample sorted, and only one part is ever in memory
+    first = {p: pl.scan_parquet(p).select(pl.col("qid").min()).collect().item() for p in a.parts}
+    schema = pl.concat(
+        [pl.scan_parquet(p).head(0).collect() for p in a.parts], how="vertical_relaxed"
+    ).schema
+    n = 0
+    with pq.ParquetWriter(
+        out, pl.DataFrame(schema=schema).to_arrow().schema, compression="zstd"
+    ) as w:
+        for p in sorted((p for p in a.parts if first[p] is not None), key=first.get):
+            x = pl.read_parquet(p).select(list(schema)).cast(schema).sort("qid")
+            q = x["qid"]
+            if q[0] != n or q[-1] != n + x.height - 1 or q.n_unique() != x.height:
+                sys.exit(
+                    f"{len(a.parts)} parts do not hold the whole sample's alignments once each "
+                    f"({p} starts at {q[0]}, not {n}): a part is missing or twice"
+                )
+            w.write_table(x.to_arrow())
+            n += x.height
+            del x, q
     cl = [Path(str(p).replace(".reads.parquet", ".classes.parquet")) for p in a.parts]
     if all(p.exists() for p in cl):
         pl.concat([pl.read_parquet(p) for p in cl]).write_parquet(f"{a.out}.classes.parquet")
-    if x["qid"].n_unique() != x.height or (x.height and x["qid"].max() != x.height - 1):
-        sys.exit(
-            f"{len(a.parts)} parts hold {x.height} alignments, not the whole sample's: "
-            "a part is missing or twice"
-        )
-    summarise(x, m, a.out, a.floor)
+    report(out, m, a.out, a.floor)
 
 
 def reference_ids(reads: Path, floor: float) -> pl.Series:
@@ -717,22 +734,41 @@ def reference(a: argparse.Namespace) -> None:
 def summarise(x: pl.DataFrame, m: dict, out: str, floor: float) -> None:
     """PREFIX.reads.parquet (every alignment's call), PREFIX.<scheme>.tsv, PREFIX.summary.json."""
     x.write_parquet(f"{out}.reads.parquet")
+    report(f"{out}.reads.parquet", m, out, floor)
+
+
+def report(reads: str, m: dict, out: str, floor: float) -> None:
+    """PREFIX.<scheme>.tsv and PREFIX.summary.json from PREFIX.reads.parquet, reading only the
+    columns they use."""
+    x = pl.scan_parquet(reads)
+    has_proteins = "proteins" in x.collect_schema().names()
+    alignments, indexed, reads_n = (
+        x.select(pl.len(), pl.col("score").is_not_null().sum(), pl.col("read").n_unique())
+        .collect(engine="streaming")
+        .row(0)
+    )
     best = (
         x.filter(pl.col("similarity") >= floor)
+        .select(
+            "read",
+            "score",
+            "qid",
+            "similarity",
+            *m["schemes"],
+            *([pl.col("proteins").list.len().alias("n_proteins")] if has_proteins else []),
+        )
         .sort("score", "qid", descending=[True, False])
         .unique("read", keep="first", maintain_order=True)
+        .collect(engine="streaming")
     )
-    reads = x["read"].n_unique()
     summary = {
-        "alignments": x.height,
-        "alignments_in_families_indexed": int(x["score"].is_not_null().sum()),
-        "reads": reads,
+        "alignments": alignments,
+        "alignments_in_families_indexed": int(indexed),
+        "reads": reads_n,
         "reads_called": best.height,
-        "reads_under_floor": reads - best.height,
+        "reads_under_floor": reads_n - best.height,
         # called reads whose tie the EM could not break: several proteins listed
-        "reads_ambiguous": int((best["proteins"].list.len() > 1).sum())
-        if "proteins" in best.columns
-        else None,
+        "reads_ambiguous": int((best["n_proteins"] > 1).sum()) if has_proteins else None,
         "floor": floor,
         "pfam": m["pfam"],
         "mgnify": m["mgnify"],
