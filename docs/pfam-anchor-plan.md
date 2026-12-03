@@ -1239,3 +1239,27 @@ Added 2026-12-02 at the user's request. The pfam mode of `~/Documents/sequencing
     - a dry run of both scripts with stand-ins for DIAMOND, Singularity and `time`.
     - No real DIAMOND run yet.
   - **Needs on Codon:** the kfp-lookup image rebuilt and `lookup-profile` rerun (for `proteins` and `PREFIX.classes.parquet`), and the kfp-seedmap image rebuilt.
+- 2026-12-03: **kap map measured on Codon** (`lookup-map/targeted.sh`; 9 of the 11 libraries, with SRR12479991 and SRR23926920 missing; lookup calls from b676875, at most 5 candidates a read; the first 2 M pairs). CPU-h for 2 M pairs, and the share of `diamond_full`'s aligned mates each mapper aligns:
+
+  | Run | Full residues / reps residues | diamond_full | diamond_reps | two_tier | kap | Run-1 reference (lookup-map, ×2) | Aligned: reps / two_tier / kap |
+  |---|---|---|---|---|---|---|---|
+  | ERR2935805 | 272 M / 74 M | 1.06 | 0.58 | 0.77 | 0.46 | 0.38 | .996 / .960 / .960 |
+  | ERR2984773 | 217 M / 82 M | 2.28 | 1.23 | 1.71 | 1.06 | 1.00 | .993 / .965 / .965 |
+  | SRR12324253 | 226 M / 114 M | 2.07 | 1.35 | 1.94 | 0.82 | 1.20 | .996 / .976 / .976 |
+  | SRR12829160 | 521 M / 162 M | 2.68 | 1.31 | 1.76 | 1.04 | 1.14 | .992 / .963 / .963 |
+  | SRR32629731 | 822 M / 98 M | 3.42 | 0.62 | 2.18 | 1.69 | 0.44 | .951 / .906 / .906 |
+  | ERR5006025 (human gut) | 1,353 M / 182 M | 11.53 | 2.87 | 4.81 | 3.59 | 2.22 | .985 / .964 / .964 |
+  | ERR6785304 (bird gut) | 2,372 M / 971 M | 10.54 | 4.48 | 5.90 | 3.12 | 2.94 | .984 / .945 / .945 |
+  | ERR5866877 (soil) | 2,673 M / 1,830 M | 10.05 | 6.83 | 7.40 | 3.96 | 4.04 | .991 / .916 / .916 |
+  | ERR4334731 (freshwater) | 3,784 M / 2,630 M | 9.84 | 7.35 | 7.75 | 5.26 | 3.50 | .991 / .898 / .898 |
+
+  - **`kap` is 1.9–3.4× cheaper than `diamond_full`.** Peak RSS is ≤ 16.6 GB throughout. The called pairs' own step (`called`) is 0.02–0.18 CPU-h, so skipping the search is nearly free, as predicted.
+  - **Candidates and equivalents inflate the reference.** `full` is 1.4–8.4× `reps` in residues. Against run 1's named-only reference, `diamond_full` costs 2.6–7.8× as much. `kap` costs about the same as run 1 (0.7–1.5×, but 3.8× for SRR32629731), while mapping to the richer reference. Run 1 ran on other nodes with an older reference, so these ratios are rough.
+  - **Tier 2 drops mates.**
+    - `two_tier` and `kap` align .90–.98 of `diamond_full`'s mates; `diamond_reps` alone aligns .95–.996.
+    - The cause is that tier 2 replaces DIAMOND's line on the representative with `seed_align`'s lines on the equivalents. `seed_align` (k 3 chains, all six frames) misses divergent reads, worst in soil and freshwater.
+    - Fix: keep tier 1's line, then add the equivalents.
+  - **Tier 2 is the costly step where there are many equivalents** (two_tier − reps: 1.6 CPU-h in SRR32629731, 1.9 in ERR5006025, 0.2 in ERR2935805). It aligns all six frames against every equivalent. Fix: use tier 1's frame and diagonal only.
+  - **Best-protein recovery is not yet measured fairly.**
+    - Recovery of `diamond_full`'s best protein: `kap` .67–.94, `two_tier` .73–.95, `diamond_reps` .46–.96. Of the called mates, .51–.95 have `diamond_full`'s best among the pair's targets (`covered`).
+    - All three are blind to ties: `diamond_full`'s top line is one of several equal-scoring equivalents. They need a tie-aware rerun (the other mapper's best score against `diamond_full`'s, and overlap with its set of tied best proteins) from the kept lines.
