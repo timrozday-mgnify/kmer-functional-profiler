@@ -375,33 +375,79 @@ def tied_best(d: pl.DataFrame) -> pl.DataFrame:
 def covered(a: argparse.Namespace) -> None:
     """For the mates the lookup called, and the other mates of called pairs: the share with one of
     their tied best lines (within TIE bits) from DIAMOND against the full reference among the pair's
-    targets (PAIRS.tsv)."""
-    t = lookup_targets(a.reads, a.floor)
-    p = pl.read_csv(a.pairs, separator="\t", has_header=False, new_columns=["pair", "protein"])
-    p = (
-        p.with_columns(pl.col("protein").str.split(","))
-        .explode("protein", empty_as_null=True)
-        .with_columns(pl.col("protein").cast(pl.Int64))
+    targets (PAIRS.tsv). Pairs in hash buckets a pass, keys hashed, on the streaming engine
+    (SRR23926920's 17 M pairs of about 20 targets each were killed at 64 GB with string keys)."""
+    run = lambda q: q.collect(engine="streaming")  # noqa: E731
+    pid = lambda e: pair_of(e).hash(seed=1)  # noqa: E731
+    # the mates the lookup called: (pair, mate)
+    called_m = run(
+        pl.scan_parquet(a.reads)
+        .filter(pl.col("proteins").is_not_null() & (pl.col("similarity") >= a.floor))
+        .select(
+            pair=pid(pl.col("read")),
+            mate=pl.when(pl.col("read").str.ends_with("_2")).then(2).otherwise(1).cast(pl.Int8),
+        )
+        .unique()
     )
-    h = hits(a.full).with_columns(
-        pair=pair_of(pl.col("qseqid")),
-        sseqid=pl.col("sseqid").cast(pl.Int64),
-    )
-    best = h.sort("bitscore", descending=True).unique(["mate", "qseqid"], keep="first")
-    # any of the mate's tied best proteins among its pair's targets
-    ok = tied_best(h).join(p, left_on=["pair", "sseqid"], right_on=["pair", "protein"], how="semi")
-    calledm = t.select("pair", "mate").unique()
-    inp = best.join(p.select("pair").unique(), on="pair", how="semi")
-    cm = inp.join(calledm, on=["pair", "mate"], how="semi")
-    om = inp.join(calledm, on=["pair", "mate"], how="anti")
-    share = lambda d: d.join(ok, on=["mate", "qseqid"], how="semi").height / max(d.height, 1)  # noqa: E731
+    m = ["mate", "qseqid"]
+    n = dict.fromkeys(["aligned", "inp", "cm", "cm_ok", "om", "om_ok"], 0)
+    for b in range(a.buckets):
+        pairs = (
+            pl.scan_csv(
+                a.pairs,
+                separator="\t",
+                has_header=False,
+                new_columns=[f"c{i}" for i in range(ncols(a.pairs))],
+                schema_overrides={"c0": pl.String, "c1": pl.String},
+            )
+            .select(pair=pl.col("c0").hash(seed=1), sseqid=pl.col("c1"))
+            .filter(pl.col("pair") % a.buckets == b)
+            .with_columns(pl.col("sseqid").str.split(","))
+            .explode("sseqid", empty_as_null=True)
+            .select("pair", sseqid=pl.col("sseqid").cast(pl.Int64))
+        )
+        h = pl.concat(
+            [
+                pl.scan_csv(
+                    f,
+                    separator="\t",
+                    has_header=False,
+                    new_columns=[f"c{i}" for i in range(ncols(f))],
+                    schema_overrides={"c0": pl.String, "c1": pl.Int64},
+                )
+                .select(
+                    mate=pl.lit(k, pl.Int8),
+                    qseqid=pl.col("c0").hash(seed=1),
+                    pair=pid(pl.col("c0")),
+                    sseqid=pl.col("c1"),
+                    bitscore=pl.col("c4" if ncols(f) == 6 else "c2").cast(pl.Float32),
+                )
+                .filter(pl.col("pair") % a.buckets == b)
+                for k, f in enumerate(a.full, 1)
+                if Path(f).stat().st_size
+            ]
+        )
+        best = h.group_by(*m, "pair").agg(B=pl.col("bitscore").max())
+        tied = h.join(best.select(*m, "B"), on=m).filter(pl.col("bitscore") >= pl.col("B") - TIE)
+        # any of the mate's tied best proteins among its pair's targets
+        ok = run(tied.join(pairs, on=["pair", "sseqid"], how="semi").select(m).unique())
+        mates = run(best.select(*m, "pair"))
+        inp = mates.join(run(pairs.select("pair").unique()), on="pair", how="semi")
+        cm = inp.join(called_m, on=["pair", "mate"], how="semi")
+        om = inp.join(called_m, on=["pair", "mate"], how="anti")
+        n["aligned"] += mates.height
+        n["inp"] += inp.height
+        n["cm"] += cm.height
+        n["om"] += om.height
+        n["cm_ok"] += cm.join(ok, on=m, how="semi").height
+        n["om_ok"] += om.join(ok, on=m, how="semi").height
     out = {
-        "mates_aligned": best.height,
-        "mates_of_called_pairs_aligned": inp.height,
-        "called_mates_aligned": cm.height,
-        "called_mates_best_in_targets": share(cm),
-        "other_mates_aligned": om.height,
-        "other_mates_best_in_targets": share(om),
+        "mates_aligned": n["aligned"],
+        "mates_of_called_pairs_aligned": n["inp"],
+        "called_mates_aligned": n["cm"],
+        "called_mates_best_in_targets": n["cm_ok"] / max(n["cm"], 1),
+        "other_mates_aligned": n["om"],
+        "other_mates_best_in_targets": n["om_ok"] / max(n["om"], 1),
     }
     Path(f"{a.out}.covered.json").write_text(json.dumps(out, indent=1) + "\n")
     print(json.dumps(out, indent=1))
@@ -804,6 +850,7 @@ def main() -> None:
     cv.add_argument("--full", type=Path, nargs="+", required=True)
     cv.add_argument("--out", required=True)
     cv.add_argument("--floor", type=float, default=0.4)
+    cv.add_argument("--buckets", type=int, default=8)
     sub.add_parser("check")
     a = p.parse_args()
     run = {
