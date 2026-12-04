@@ -8,6 +8,12 @@ of an exhaustive search.
                          --ref ref.faa --out PREFIX        PREFIX.genes.faa, PREFIX.calls.faa
   zymo_lookup.py measure --sample ... --read-hits A.tsv --gene-hits B.tsv --call-hits C.tsv
                          --out PREFIX                      PREFIX.calls.parquet, PREFIX.summary.tsv
+  zymo_lookup.py maphits --sample PREFIX.sample.parquet --map S_pfam_map.r1.tsv.gz [r2]
+                         --ref S_pfam_map.ref.faa --out PREFIX
+                         PREFIX.maphits.parquet, PREFIX.maphits.faa
+  zymo_lookup.py mapmeasure --sample ... --maphits ... --read-hits A.tsv --gene-hits Bmap.tsv
+                         --map-hits Cmap.tsv --call-hits C.tsv --name S --out PREFIX
+                         PREFIX.map.parquet, PREFIX.map_summary.tsv
   zymo_lookup.py check   the self-check
 
 A read is one per sequenced read: the alignment behind its best call at or over the floor, as
@@ -25,9 +31,20 @@ measure, per read with a gene:
   ratio         the gene's bit score against the call over its best (C, genes -> the calls)
   cluster_like  the call and a gene at >= 90% identity over >= 80% of both: they would share an
                 MGnify90 cluster, or near enough
+
+The map (the raw-reads pipeline's PFAM_MAP, kap map: DIAMOND blastx of every mate against the
+sample's map reference) on the same sampled reads: each mate of a sampled read's pair (pair: the
+read's first word less /1, /2, _1 or _2, as mapref.py) by its best hit, the hits within TIE bits of
+it as its candidates. Its truth: the gene's best proteins in the map's own reference (Bmap, genes ->
+S_pfam_map.ref.faa, which holds the lookup's candidates and their groups' members), so a member as
+good as the called representative is not marked wrong. mapmeasure scores each mate (a mate with no
+hit is wrong: mapped says how many had one; right_mapped is right among those) and the lookup's own
+calls against that same truth, so the two read side by side.
 """
 
 import argparse
+import gzip
+import re
 import sys
 from pathlib import Path
 
@@ -48,6 +65,8 @@ B_COLS = [
     "bits",
 ]
 SIM_BINS = [0.7, 0.9, 0.99999]
+PAIR = re.compile(r"^(\S*?)(?:/[12]|_[12])?(?:\s|$)")  # mapref.PAIR: a read's pair id
+TIE = 1.0  # bits: a mate's hits this close to its best are its candidates (mapref.TIE)
 SIM_LABELS = ["<.7", ".7-.9", ".9-1", "1"]
 
 
@@ -221,10 +240,14 @@ def score(s: pl.DataFrame, rg: pl.DataFrame, b: pl.DataFrame, c: pl.DataFrame) -
 def summarise(x: pl.DataFrame, by: list[str]) -> pl.DataFrame:
     g = x.filter("in_ref")
     head = x.group_by(by).agg(
-        reads=pl.len(), has_gene=pl.col("has_gene").mean(), in_ref=pl.col("in_ref").sum()
+        reads=pl.len(),
+        has_gene=pl.col("has_gene").mean(),
+        in_ref=pl.col("in_ref").sum(),
+        mapped=pl.col("protein").is_not_null().mean(),
     )
     tail = g.group_by(by).agg(
         right=pl.col("right").mean(),
+        right_mapped=pl.col("right").filter(pl.col("protein").is_not_null()).mean(),
         right_any=pl.col("right_any").mean(),
         ambiguous=pl.col("ambiguous").mean(),
         cluster_like=pl.col("cluster_like").mean(),
@@ -250,6 +273,126 @@ def measure(a: argparse.Namespace) -> None:
     out.write_csv(f"{a.out}.summary.tsv", separator="\t", float_precision=4)
     with pl.Config(tbl_rows=20, tbl_cols=20):
         print(out)
+
+
+def map_hits(s: pl.DataFrame, paths: list[Path]) -> pl.DataFrame:
+    """Each sampled read's mates in the map's DIAMOND lines (qseqid sseqid bitscore ... pident ...,
+    kfp-pileup call's columns): per qid and mate, the best hit, its identity, and every hit within
+    TIE bits of it. Streamed: a sample's map runs to hundreds of millions of lines, of which only
+    the sampled pairs' are kept. A mate with no hit has no row."""
+    keep: dict[str, list[int]] = {}
+    for q, r in s.select("qid", "read").iter_rows():
+        keep.setdefault(PAIR.match(r).group(1), []).append(q)
+    rows = []
+    for mate, path in enumerate(paths, 1):
+        with gzip.open(path, "rt") as f:
+            for line in f:
+                c = line.split("\t")
+                for q in keep.get(PAIR.match(c[0]).group(1), ()):
+                    rows.append((q, mate, c[1], float(c[2]), float(c[9])))
+    d = pl.DataFrame(
+        rows,
+        schema={
+            "qid": pl.UInt32,
+            "mate": pl.Int8,
+            "hit": pl.String,
+            "bits": pl.Float64,
+            "pident": pl.Float64,
+        },
+        orient="row",
+    )
+    by = ["qid", "mate"]
+    return (
+        d.filter(pl.col("bits") >= pl.col("bits").max().over(by) - TIE)
+        .sort("bits", "hit", descending=[True, False])
+        .group_by(by, maintain_order=True)
+        .agg(
+            protein=pl.col("hit").first(),
+            similarity=pl.col("pident").first() / 100,
+            proteins=pl.col("hit").unique().sort(),
+        )
+        .with_columns(ties=pl.col("proteins").list.len())
+    )
+
+
+def maphits(a: argparse.Namespace) -> None:
+    s = pl.read_parquet(a.sample)
+    h = map_hits(s, a.map)
+    h.write_parquet(f"{a.out}.maphits.parquet")
+    keep = set(h["proteins"].explode(empty_as_null=True).drop_nulls().to_list())
+    n = 0
+    with open(f"{a.out}.maphits.faa", "w") as f:
+        for name, seq in fasta(a.ref, keep):
+            f.write(f">{name}\n{seq}\n")
+            n += 1
+    mates = h.select("qid", "mate").unique().height
+    print(
+        f"{mates} of {s.height * len(a.map)} mates hit; {n} of {len(keep)} proteins",
+        file=sys.stderr,
+    )
+
+
+def map_rows(s: pl.DataFrame, h: pl.DataFrame, mate: int) -> pl.DataFrame:
+    """The sampled reads as score() takes them, a call being this mate's best map hit (null: none),
+    its candidates the hits within TIE, as MGYP ids (score() takes bundle.py's `proteins`)."""
+    return (
+        s.select("qid", "read", "residues")
+        .join(h.filter(pl.col("mate") == mate).drop("mate"), on="qid", how="left")
+        .with_columns(
+            pl.col("proteins").list.eval(pl.lit("MGYP") + pl.element().str.zfill(12)),
+        )
+    )
+
+
+def mapmeasure(a: argparse.Namespace) -> None:
+    s = pl.read_parquet(a.sample).with_columns(pl.col("protein").cast(pl.String))
+    h = pl.read_parquet(a.maphits)
+    rg, bmap = read_genes(a.read_hits), tsv(a.gene_hits, B_COLS)
+    parts = {"lookup": score(s, rg, bmap, tsv(a.call_hits, B_COLS))}
+    cmap = tsv(a.map_hits, B_COLS)
+    for m in sorted(h["mate"].unique().to_list()) or [1]:
+        parts[f"map mate {m}"] = score(map_rows(s, h, m), rg, bmap, cmap)
+    x = pl.concat(
+        [p.select(*KEEP).with_columns(method=pl.lit(k)) for k, p in parts.items()],
+        how="vertical_relaxed",
+    ).with_columns(pl.col("sim_bin").cast(pl.String))
+    x.write_parquet(f"{a.out}.map.parquet")
+    out = pl.concat(
+        [
+            summarise(x, ["method"]).with_columns(slice=pl.lit("all")),
+            summarise(x, ["method", "tied"]).rename({"tied": "slice"}),
+        ],
+        how="diagonal",
+    )
+    out = (
+        out.with_columns(sample=pl.lit(a.name))
+        .select("sample", "method", "slice", pl.exclude("sample", "method", "slice"))
+        .sort("method", "slice")
+    )
+    out.write_csv(f"{a.out}.map_summary.tsv", separator="\t", float_precision=4)
+    with pl.Config(tbl_rows=20, tbl_cols=20):
+        print(out)
+
+
+# what mapmeasure keeps of score()'s rows, the lookup's and the map's alike
+KEEP = [
+    "qid",
+    "read",
+    "protein",
+    "similarity",
+    "ties",
+    "has_gene",
+    "in_ref",
+    "gene",
+    "genes",
+    "right",
+    "right_any",
+    "ambiguous",
+    "ratio",
+    "cluster_like",
+    "sim_bin",
+    "tied",
+]
 
 
 def check() -> None:
@@ -285,6 +428,45 @@ def check() -> None:
     assert x["cluster_like"].to_list() == [True, True, False]
     assert abs(x["ratio"][1] - 0.9) < 1e-9 and x["ratio"][0] == 1.0
     assert x["tied"].to_list() == ["unique", "tied", "unique"]
+
+    # the map: r0's pair (merged read r0; mates r0/1, r0/2) hits the truth with mate 1 and, tied
+    # with it, protein 11 too; mate 2 only 11. r1's mates have no hit. Lines of unsampled reads
+    # (r9) are left out.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for m, lines in (
+            (
+                1,
+                [
+                    ("r0/1", "10", 60.0, 99.0),
+                    ("r0/1", "11", 59.5, 97.0),
+                    ("r9/1", "10", 80.0, 99.0),
+                ],
+            ),
+            (2, [("r0/2", "11", 50.0, 95.0), ("r0/2", "12", 40.0, 80.0)]),
+        ):
+            p = Path(d) / f"r{m}.tsv.gz"
+            with gzip.open(p, "wt") as f:
+                for q, h, bits, pid in lines:
+                    f.write(f"{q}\t{h}\t{bits}\t1\t30\t1\t30\t1\t30\t{pid}\t30\n")
+            paths.append(p)
+        h = map_hits(s, paths).sort("qid", "mate")
+    assert h.select("qid", "mate", "protein", "ties").rows() == [
+        (0, 1, "10", 2),
+        (0, 2, "11", 1),
+    ], h
+    assert h["proteins"][0].to_list() == ["10", "11"] and abs(h["similarity"][0] - 0.99) < 1e-9
+    m1 = score(map_rows(s, h, 1), rg, b, b).sort("qid")
+    assert m1["right"].to_list() == [True, False, False]  # r1's mate 1 has no hit: wrong
+    assert m1["right_any"].to_list() == [True, False, False]
+    assert m1["ambiguous"].to_list() == [True, False, False]
+    m2 = score(map_rows(s, h, 2), rg, b, b).sort("qid")
+    assert m2["right"].to_list() == [False, False, False] and m2["cluster_like"][0]
+    assert abs(m2["ratio"][0] - 0.9) < 1e-9
+    t = summarise(m1.with_columns(slice=pl.lit("all")), ["slice"])
+    assert t["mapped"][0] == 1 / 3 and t["right"][0] == 0.5 and t["right_mapped"][0] == 1.0, t
     print("ok")
 
 
@@ -311,9 +493,30 @@ def main() -> None:
     m.add_argument("--call-hits", type=Path, required=True)
     m.add_argument("--name", required=True)
     m.add_argument("--out", required=True)
+    mh = sub.add_parser("maphits")
+    mh.add_argument("--sample", type=Path, required=True)
+    mh.add_argument("--map", type=Path, nargs="+", required=True)
+    mh.add_argument("--ref", type=Path, required=True)
+    mh.add_argument("--out", required=True)
+    mm = sub.add_parser("mapmeasure")
+    mm.add_argument("--sample", type=Path, required=True)
+    mm.add_argument("--maphits", type=Path, required=True)
+    mm.add_argument("--read-hits", type=Path, required=True)
+    mm.add_argument("--gene-hits", type=Path, required=True)
+    mm.add_argument("--map-hits", type=Path, required=True)
+    mm.add_argument("--call-hits", type=Path, required=True)
+    mm.add_argument("--name", required=True)
+    mm.add_argument("--out", required=True)
     sub.add_parser("check")
     a = p.parse_args()
-    {"sample": sample, "pick": pick, "measure": measure, "check": lambda _: check()}[a.cmd](a)
+    {
+        "sample": sample,
+        "pick": pick,
+        "measure": measure,
+        "maphits": maphits,
+        "mapmeasure": mapmeasure,
+        "check": lambda _: check(),
+    }[a.cmd](a)
 
 
 if __name__ == "__main__":

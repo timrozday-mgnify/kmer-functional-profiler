@@ -11,7 +11,8 @@
 # the proteins the sample's reads were called to. DIAMOND three times: reads -> the standard's genes, those genes ->
 # the called proteins (truth), and -> the sampled calls (how close a wrong call is).
 #   RESULTS=<raw-reads>/hpc/pfam-arms/results/kfpfam_top REFS=<B9 truth>/refs sbatch run.sh
-#   RESULTS   the arm's results: <sample>/function-summary/pfam/<sample>_pfam_{lookup.reads,alignments}.parquet
+#   RESULTS   the arm's results: <sample>/function-summary/pfam/<sample>_pfam_{lookup.reads,alignments}.parquet,
+#             and the map's (--pfam_map) <sample>_pfam_map.{r1,r2}.tsv.gz and .ref.faa where they are there
 #   REFS      B9's references: std/genes/*.faa and d6331/genes/*.faa (nar-review-response data/B9/truth/refs)
 #   N=20000  SEED=0  FLOOR=0.4  SAMPLES='ERR2984773 ...' (the six Zymo runs by default)
 #   the called proteins: ../lookup-map/results/<sample>/ref.faa (lookup-map's refs.sh, from the release), else
@@ -19,6 +20,9 @@
 # Read, in results/:
 #   summary.tsv               every sample: reads, has_gene, right, cluster_like, ratio, by ties and similarity
 #   <sample>.calls.parquet    each sampled read: call, similarity, ties, gene, right, ratio, cluster_like
+#   map_summary.tsv           the map (kap map) on the same reads, each mate by its best hit, and the lookup, both
+#                             against the gene's best proteins in the map's reference: mapped, right, right_mapped,
+#                             right_any, cluster_like, ratio; <sample>.map.parquet per read, method and mate
 # Re-running skips the steps whose output is there.
 source ../common.sh
 : "${RESULTS:?the arm's results directory}" "${REFS:?B9's truth refs, with std/ and d6331/}"
@@ -77,6 +81,26 @@ for s in $SAMPLES; do
         --max-target-seqs 0 "${FMT[@]}" sstart send slen bitscore --out "$O/C.tsv"
     $PY "$L/zymo_lookup.py" measure --sample "$o.sample.parquet" --read-hits "$o/A.tsv" --gene-hits "$o/B.tsv" \
         --call-hits "$o/C.tsv" --name "$s" --out "$o"
+
+    # The map, where the run has one: each sampled read's mates by their best hit in the map's reference. Truth there
+    # is the gene's best in that reference (Bmap), which holds the called proteins' group members too
+    mp=${p}_pfam_map && maps=("$mp".r[12].tsv.gz)
+    [[ -s ${maps[0]} && -s $mp.ref.faa ]] || { echo "$s: no map ($mp.r1.tsv.gz, .ref.faa)" >&2; continue; }
+    [[ -s $o/map.ref.faa ]] || cp "$mp.ref.faa" "$o/map.ref.faa"  # in results/: DIAMOND's container binds it only
+    [[ -s $o.maphits.parquet ]] || $PY "$L/zymo_lookup.py" maphits --sample "$o.sample.parquet" --map "${maps[@]}" \
+        --ref "$o/map.ref.faa" --out "$o"
+    [[ -s $o/map.ref.dmnd ]] || d makedb --in "$O/map.ref.faa" --db "$O/map.ref" --threads "$t"
+    [[ -s $o.maphits.dmnd ]] || d makedb --in "$out/$s.maphits.faa" --db "$out/$s.maphits" --threads "$t"
+    [[ -s $o/Bmap.tsv ]] || d blastp --db "$O/map.ref.dmnd" --query "$out/$s.genes.faa" --threads "$t" --sensitive \
+        --max-target-seqs 25 "${FMT[@]}" sstart send slen bitscore --out "$O/Bmap.tsv"
+    [[ -s $o/Cmap.tsv ]] || d blastp --db "$out/$s.maphits.dmnd" --query "$out/$s.genes.faa" --threads "$t" \
+        --sensitive --max-target-seqs 0 "${FMT[@]}" sstart send slen bitscore --out "$O/Cmap.tsv"
+    $PY "$L/zymo_lookup.py" mapmeasure --sample "$o.sample.parquet" --maphits "$o.maphits.parquet" \
+        --read-hits "$o/A.tsv" --gene-hits "$o/Bmap.tsv" --map-hits "$o/Cmap.tsv" --call-hits "$o/C.tsv" \
+        --name "$s" --out "$o"
 done
 { head -1 -q results/*.summary.tsv | head -1; tail -q -n +2 results/*.summary.tsv; } > results/summary.tsv
+if compgen -G 'results/*.map_summary.tsv' > /dev/null; then
+    { head -1 -q results/*.map_summary.tsv | head -1; tail -q -n +2 results/*.map_summary.tsv; } > results/map_summary.tsv
+fi
 echo finished
