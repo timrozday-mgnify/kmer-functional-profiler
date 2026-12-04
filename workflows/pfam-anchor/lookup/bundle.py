@@ -694,8 +694,8 @@ def reference_ids(reads: Path, floor: float) -> pl.Series:
 def reference(a: argparse.Namespace) -> None:
     """Each sample's mapping reference, OUT/<sample>.faa, from one scan of the release's
     mgy_protein_sequences.parquet (its ids are spread over every row group, so one scan serves every
-    sample); OUT/<sample>.json: proteins wanted, written, residues, and left out for a sequence of
-    NULs."""
+    sample); OUT/<sample>.json: proteins wanted, written, residues, and dropped: left out for a
+    sequence with a NUL or without a residue letter."""
     ids = {
         p.name.removesuffix(".reads.parquet").removesuffix("_pfam_lookup"): reference_ids(
             p, a.floor
@@ -720,9 +720,12 @@ def reference(a: argparse.Namespace) -> None:
     for name, s in ids.items():
         x = seqs.join(pl.DataFrame({"protein_id": s}), on="protein_id").sort("protein_id")
         # the release holds some proteins whose sequence is NUL bytes (92 of 2026_07's in one
-        # sample's reference), which DIAMOND refuses: left out, and counted
-        nul = x["sequence"].str.contains("\x00", literal=True)
-        dropped, x = x.filter(nul), x.filter(~nul)
+        # sample's reference) or empty, which DIAMOND refuses: left out (with any null), and counted
+        q = pl.col("sequence")
+        bad = (
+            q.is_null() | q.str.contains("\x00", literal=True) | ~q.str.contains("[A-Za-z]")
+        ).fill_null(True)
+        dropped, x = x.filter(bad), x.filter(~bad)
         with open(a.out_dir / f"{name}.faa", "w") as f:
             for pid, seq in x.iter_rows():
                 f.write(f">{pid}\n{seq}\n")
@@ -730,7 +733,7 @@ def reference(a: argparse.Namespace) -> None:
             "proteins": s.len(),
             "written": x.height,
             "residues": int(x["sequence"].str.len_bytes().sum()),
-            "nul_dropped": dropped.height,
+            "dropped": dropped.height,
         }
         (a.out_dir / f"{name}.json").write_text(json.dumps(info) + "\n")
         print(name, json.dumps(info), flush=True)

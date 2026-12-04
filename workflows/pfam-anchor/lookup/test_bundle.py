@@ -444,17 +444,31 @@ with tempfile.TemporaryDirectory() as tmp:
         got.append(pl.read_parquet(d / f"q{b}.reads.parquet").sort("read").drop("qid").rows())
     assert got[0] == got[1] and got[0][0][-2] == "MGYP000000000101", got  # protein, then proteins
 
-    # reference: a protein whose sequence in the release is NUL bytes is left out and counted
+    # reference: proteins whose sequence in the release is NUL bytes, empty, only a stop or null are
+    # left out and counted
     r = d / "rf"
     r.mkdir()
     pl.DataFrame(
         {
-            "proteins": [["MGYP000000000001", "MGYP000000000002"], ["MGYP000000000003"]],
+            "proteins": [
+                [
+                    "MGYP000000000001",
+                    "MGYP000000000002",
+                    "MGYP000000000004",
+                    "MGYP000000000005",
+                    "MGYP000000000006",
+                    "MGYP000000000007",
+                ],
+                ["MGYP000000000003"],
+            ],
             "similarity": [0.9, 0.1],
         }
     ).write_parquet(r / "S_pfam_lookup.reads.parquet")
     pl.DataFrame(
-        {"protein_id": [1, 2, 3], "sequence": ["MKV", "\x00\x00\x00", "MAA"]}
+        {
+            "protein_id": [1, 2, 3, 4, 5, 6, 7],
+            "sequence": ["MKV", "\x00\x00\x00", "MAA", "", "*", None, "MA*"],
+        }
     ).write_parquet(r / "rel.parquet")
     run(
         "reference",
@@ -465,7 +479,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "--out-dir",
         r / "out",
     )
-    assert (r / "out/S.faa").read_text() == ">1\nMKV\n", (r / "out/S.faa").read_text()
+    assert (r / "out/S.faa").read_text() == ">1\nMKV\n>7\nMA*\n", (r / "out/S.faa").read_text()
     info = json.loads((r / "out/S.json").read_text())
-    assert info == {"proteins": 2, "written": 1, "residues": 3, "nul_dropped": 1}, info
+    assert info == {"proteins": 6, "written": 2, "residues": 6, "dropped": 4}, info
 print("all bundle tests pass")
