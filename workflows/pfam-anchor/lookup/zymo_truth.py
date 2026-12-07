@@ -12,6 +12,13 @@ protein (hpc/kfp-ablations/lookup-truth).
   zymo_truth.py score   --calls PREFIX.calls.parquet --read-hits A.tsv --truth T.reads.parquet
                         --name S --out PREFIX [--classes LOOKUP.classes.parquet]
         PREFIX.summary.tsv, PREFIX.domains.parquet
+  zymo_truth.py mapscore --calls PREFIX.calls.parquet --read-hits A.tsv --truth T.reads.parquet
+                        --maphits Z.maphits.parquet --name S --out PREFIX [--classes ...]
+        PREFIX.map_truth.tsv: kap map held to score's truth, on the reads lookup-zymo sampled (its
+        maphits: each mate's best map hit and the hits within TIE bits). A mate's best hit is
+        its call and its tied hits its candidates; its family is the read's lookup call's. The
+        lookup's own calls on the same reads alongside. mapped: the share of those reads whose
+        mate has a hit; read_right(_any) counts mapped mates only, _of_called counts every read
   zymo_truth.py check   the self-check
 
 A read's gene: zymo_lookup.read_genes (DIAMOND, >= 95% identity over >= 95% of its residues). A
@@ -258,6 +265,60 @@ def score_cmd(a: argparse.Namespace) -> None:
     print(json.dumps({"sample": a.name, **out}, indent=1))
 
 
+def map_score(calls, h, rg, truth, classes=None) -> list[dict]:
+    """score()'s read figures for the lookup's calls and each mate's map hits on h's reads."""
+    import polars as pl
+
+    q = pl.col("qid").cast(pl.UInt32)
+    calls = calls.with_columns(q).join(h.select(q).unique(), on="qid", how="semi")
+    rg = rg.with_columns(q).join(calls.select("qid"), on="qid", how="semi")
+    keep = ("reads_called", "reads_on_domain", "read_right", "read_right_any")
+    _, o = score(calls, rg, truth, unique=False, classes=classes)
+    base = o["reads_on_domain"]
+    rows = [{"method": "lookup", "mapped": 1.0, **{k: o[k] for k in keep}}]
+    for m in sorted(h["mate"].unique().to_list()):
+        hm = h.filter(pl.col("mate") == m).select(
+            q,
+            protein=pl.col("protein").cast(pl.String).str.replace("^MGYP", "").cast(pl.Int64),
+            proteins=pl.col("proteins").list.eval(
+                pl.lit("MGYP") + pl.element().cast(pl.String).str.replace("^MGYP", "")
+            ),
+        )
+        mc = calls.select("qid", "pfam").join(hm, on="qid")
+        _, o = score(mc, rg, truth, unique=False, classes=classes)
+        r = {
+            "method": f"map mate {m}",
+            "mapped": mc.height / max(calls.height, 1),
+            **{k: o[k] for k in keep},
+        }
+        for k in ("read_right", "read_right_any"):  # an unmapped mate counts as wrong
+            r[f"{k}_of_called"] = o[k] * o["reads_on_domain"] / max(base, 1)
+        rows.append(r)
+    return rows
+
+
+def mapscore_cmd(a: argparse.Namespace) -> None:
+    import polars as pl
+
+    sys.path.insert(0, str(HERE))
+    from zymo_lookup import read_genes
+
+    cols = ["qid", "pfam", "protein", "proteins"]
+    calls = pl.read_parquet(
+        a.calls, columns=[c for c in cols if c in pl.read_parquet_schema(a.calls)]
+    )
+    calls = calls.with_columns(
+        protein=pl.col("protein").cast(pl.String).str.replace("^MGYP", "").cast(pl.Int64)
+    )
+    truth = pl.concat([pl.read_parquet(t) for t in a.truth], how="diagonal_relaxed")
+    cl = pl.read_parquet(a.classes) if a.classes and a.classes.exists() else None
+    rows = map_score(calls, pl.read_parquet(a.maphits), read_genes(a.read_hits), truth, cl)
+    out = pl.DataFrame([{"sample": a.name, **r} for r in rows], infer_schema_length=None)
+    out.write_csv(f"{a.out}.map_truth.tsv", separator="\t", float_precision=4)
+    with pl.Config(tbl_cols=20, tbl_width_chars=200):
+        print(out)
+
+
 def check() -> None:
     """Gene g has domains PF1 (truth 10, 11 tied) and PF2 (truth 20); h's PF1 has truth 30.
     Reads: 0 and 1 on g PF1 (called 11 and 12, 12 with 10 as candidate), 2 on g PF2 (called 21),
@@ -290,6 +351,32 @@ def check() -> None:
     assert (o["called_proteins"], o["called_truth_proteins"]) == (5, 3), o  # 11, 30, 10 are truths
     assert abs(o["precision_reads"] - 0.6) < 1e-9 and abs(o["precision_gene_reads"] - 0.5) < 1e-9, o
     assert (o["truth_proteins"], o["truth_called"]) == (3, 2), o  # 10, 11, 20: 10 and 11 called
+    # the map on reads 0-2 (0 and 2 sampled with mate 1 hits; 1 unmapped): 0 hits 10 (right),
+    # 2 hits 21 with 20 tied (right_any only)
+    h = pl.DataFrame(
+        {
+            "qid": [0, 1, 2],
+            "mate": [1, 2, 1],
+            "protein": ["10", "11", "21"],
+            "proteins": [["10"], ["11"], ["20", "21"]],
+        },
+        schema_overrides={"qid": pl.UInt32, "mate": pl.Int8},
+    )
+    lk, m1, m2 = map_score(calls, h, rg, truth)
+    assert (lk["reads_on_domain"], lk["read_right"], lk["read_right_any"]) == (3, 1 / 3, 2 / 3), lk
+    assert (m1["mapped"], m1["reads_on_domain"], m1["read_right"], m1["read_right_any"]) == (
+        2 / 3,
+        2,
+        0.5,
+        1.0,
+    ), m1
+    assert (
+        abs(m1["read_right_of_called"] - 1 / 3) < 1e-9
+        and abs(m1["read_right_any_of_called"] - 2 / 3) < 1e-9
+    ), m1
+    assert (m2["reads_on_domain"], m2["read_right"]) == (1, 1.0), (
+        m2
+    )  # read 1's mate 2 hits 11, a truth of g PF1
     print("ok")
 
 
@@ -313,9 +400,20 @@ def main() -> None:
     s.add_argument("--name", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--classes", type=Path, help="bundle.py's PREFIX.classes.parquet, if any")
+    m = sub.add_parser("mapscore")
+    m.add_argument("--calls", type=Path, required=True)
+    m.add_argument("--read-hits", type=Path, required=True)
+    m.add_argument("--truth", type=Path, nargs="+", required=True)
+    m.add_argument(
+        "--maphits", type=Path, required=True, help="lookup-zymo's PREFIX.maphits.parquet"
+    )
+    m.add_argument("--name", required=True)
+    m.add_argument("--out", required=True)
+    m.add_argument("--classes", type=Path, help="bundle.py's PREFIX.classes.parquet, if any")
     sub.add_parser("check")
     a = p.parse_args()
-    {"domains": domains, "reads": reads, "score": score_cmd, "check": lambda _: check()}[a.cmd](a)
+    cmds = {"domains": domains, "reads": reads, "score": score_cmd, "mapscore": mapscore_cmd}
+    cmds.get(a.cmd, lambda _: check())(a)
 
 
 if __name__ == "__main__":

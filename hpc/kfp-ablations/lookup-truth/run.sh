@@ -23,6 +23,8 @@
 #   PARTS=32  PART_CPUS=4  PART_MEM=32G  PART_TIME=12:00:00   each array task's share and request
 #   SAMPLES='ERR2984773 ...' (the six Zymo runs by default)
 #   LOOKUP=<dir> OUT=results-<name>  `sbatch run.sh score` on lookup-profile's calls in LOOKUP (the truth as built)
+#   mapscore: kap map against the same truth, on the reads lookup-zymo sampled (ZYMO=../lookup-zymo/results, its
+#   <sample>.maphits.parquet), after score; OUT as score's. Writes OUT/map_truth.tsv (zymo_truth.py's docstring)
 # Read, in results/:
 #   summary.tsv              every sample: recall_1, recall_10 (and _any: a read's candidates), read_right,
 #                            precision (distinct proteins called), precision_reads, precision_gene_reads,
@@ -120,5 +122,18 @@ score)
     { head -1 -q "$O"/*.summary.tsv | head -1; tail -q -n +2 "$O"/*.summary.tsv; } > "$O/summary.tsv"
     echo finished
     ;;
-*) echo "run.sh [setup|part|score]" >&2; exit 1 ;;
+mapscore)  # kap map held to the same truth, on lookup-zymo's sampled reads: `OUT=results-<name> sbatch run.sh mapscore`
+    O=${OUT:-results} Z=$(realpath "${ZYMO:-../lookup-zymo/results}")
+    for s in $SAMPLES; do
+        b=${BUNDLE_OF[$s]:?$s is not a Zymo run}
+        [[ -s $O/$s.calls.parquet && -s $O/$s.A.tsv ]] || { echo "$s: no $O/$s.calls.parquet or .A.tsv: run.sh score first" >&2; exit 1; }
+        [[ -s $Z/$s.maphits.parquet ]] || { echo "$s: no $Z/$s.maphits.parquet: run lookup-zymo with the map first" >&2; exit 1; }
+        $PY "$L/zymo_truth.py" mapscore --calls "$O/$s.calls.parquet" --read-hits "$O/$s.A.tsv" \
+            --truth "results/truth/$b.reads.parquet" --maphits "$Z/$s.maphits.parquet" --name "$s" --out "$O/$s" \
+            --classes "$RESULTS/$s/function-summary/pfam/${s}_pfam_lookup.classes.parquet"
+    done
+    { head -1 -q "$O"/*.map_truth.tsv | head -1; tail -q -n +2 "$O"/*.map_truth.tsv; } > "$O/map_truth.tsv"
+    echo finished
+    ;;
+*) echo "run.sh [setup|part|score|mapscore]" >&2; exit 1 ;;
 esac
