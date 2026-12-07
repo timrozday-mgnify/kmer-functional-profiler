@@ -135,28 +135,36 @@ def score(calls, rg, truth, unique=True, classes=None):
     a window several genes share (strains of a species) counts for each, so a rare strain's gene can
     have reads, every one called to an abundant strain's protein, and no read of its own (D6331's
     E. coli, devset 2026-12-02). classes: bundle.py's PREFIX.classes (protein, equivalents): a
-    read's candidates count with their equivalents, which no read tells apart."""
+    truth protein counts with its whole class, which no read tells apart, for right and right_any
+    alike (the map hits any member)."""
     import polars as pl
 
     sets = truth_sets(truth)
     domains_ = sets.group_by("gene", "pfam").agg(similarity=pl.col("similarity").max())
     any_sets = sets.select("gene", "pfam", "protein")
-    if "proteins" in calls.columns:  # the tie-break's candidates; without them, the call alone
-        if classes is not None and classes.height:
-            # a truth protein that is some class's equivalent counts as the class's listed
-            # member: the truth is small, a read's candidates times their equivalents is not
-            eq = (
-                classes.select(
-                    rep=pl.col("protein").str.slice(4).cast(pl.Int64),
-                    protein=pl.col("equivalents"),
-                )
+    if classes is not None and classes.height:
+        # a truth protein counts with its whole class (the listed member and its equivalents),
+        # which no read tells apart: the map's reference holds every member, so its hit may be
+        # any of them. The truth is small, a read's candidates times their equivalents is not
+        rep = pl.col("protein").str.slice(4).cast(pl.Int64)
+        members = pl.concat(
+            [
+                classes.select(grp=rep, protein=rep),
+                classes.select(grp=rep, protein=pl.col("equivalents"))
                 .explode("protein", empty_as_null=True)
                 .drop_nulls()
-                .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64))
-            )
-            any_sets = pl.concat(
-                [any_sets, any_sets.join(eq, on="protein").select("gene", "pfam", protein="rep")]
-            ).unique()
+                .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64)),
+            ]
+        ).unique()
+        any_sets = pl.concat(
+            [
+                any_sets,
+                any_sets.join(members, on="protein")
+                .join(members, on="grp", suffix="_eq")
+                .select("gene", "pfam", protein="protein_eq"),
+            ]
+        ).unique()
+    if "proteins" in calls.columns:  # the tie-break's candidates; without them, the call alone
         # only candidates that are some domain's truth can count, so keep those while streaming:
         # every called read's candidates at once ran a full-depth sample out of 64 GB (Codon,
         # 2026-12-07); the truth is a few thousand proteins
@@ -174,9 +182,7 @@ def score(calls, rg, truth, unique=True, classes=None):
     on = rg.join(calls.select("qid", "pfam", "protein"), on="qid").join(
         domains_.select("gene", "pfam"), on=["gene", "pfam"], how="semi"
     )
-    right = on.join(
-        sets.select("gene", "pfam", "protein"), on=["gene", "pfam", "protein"], how="semi"
-    )
+    right = on.join(any_sets, on=["gene", "pfam", "protein"], how="semi")
     right_any = (
         on.select("qid", "gene", "pfam")
         .join(cand, on="qid")
@@ -377,6 +383,17 @@ def check() -> None:
     assert (m2["reads_on_domain"], m2["read_right"]) == (1, 1.0), (
         m2
     )  # read 1's mate 2 hits 11, a truth of g PF1
+    # classes: 20 listed with equivalent 22; 15 listed with 11 (a truth) among its equivalents.
+    # Read 2 hitting 22 and read 0 hitting 15 are right only once classes are given
+    cl = pl.DataFrame({"protein": ["MGYP20", "MGYP15"], "equivalents": [["MGYP22"], ["MGYP11"]]})
+    h = pl.DataFrame(
+        {"qid": [0, 2], "mate": [1, 1], "protein": ["15", "22"], "proteins": [["15"], ["22"]]},
+        schema_overrides={"qid": pl.UInt32, "mate": pl.Int8},
+    )
+    _, m = map_score(calls, h, rg, truth)
+    assert (m["read_right"], m["read_right_any"]) == (0.0, 0.0), m
+    _, m = map_score(calls, h, rg, truth, classes=cl)
+    assert (m["read_right"], m["read_right_any"]) == (1.0, 1.0), m
     print("ok")
 
 
