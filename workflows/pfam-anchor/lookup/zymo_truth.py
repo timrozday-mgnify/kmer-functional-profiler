@@ -159,9 +159,14 @@ def score(calls, rg, truth, unique=True, classes=None):
         any_sets = pl.concat(
             [
                 any_sets,
+                # each domain's classes once before expanding: the truth keeps every tie, so a
+                # domain can list a whole class (8,714 members in SRR32629731's), and expanding
+                # each listed member was k² rows a domain (out of 128 GB, Codon, 2026-12-07)
                 any_sets.join(members, on="protein")
-                .join(members, on="grp", suffix="_eq")
-                .select("gene", "pfam", protein="protein_eq"),
+                .select("gene", "pfam", "grp")
+                .unique()
+                .join(members, on="grp")
+                .select("gene", "pfam", "protein"),
             ]
         ).unique()
     if "proteins" in calls.columns:  # the tie-break's candidates; without them, the call alone
