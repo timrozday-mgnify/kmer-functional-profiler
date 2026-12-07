@@ -86,12 +86,17 @@ for s in $SAMPLES; do
     # is the gene's best in that reference (Bmap), which holds the called proteins' group members too
     mp=${p}_pfam_map && maps=("$mp".r[12].tsv.gz)
     [[ -s ${maps[0]} && -s $mp.ref.faa ]] || { echo "$s: no map ($mp.r1.tsv.gz, .ref.faa)" >&2; continue; }
-    [[ -s $o/map.ref.faa ]] || cp "$mp.ref.faa" "$o/map.ref.faa"  # in results/: DIAMOND's container binds it only
+    # copied into results/ (DIAMOND's container binds it only), less proteins with a NUL or no residue letter: the
+    # release holds some, makedb refuses them, and PFAM_MAP drops them too (a record is two lines, >id and sequence)
+    if [[ ! -s $o/map_ref.faa ]]; then
+        tr '\000' '#' < "$mp.ref.faa" | paste - - | grep -v -e '#' -e $'\t[^A-Za-z]*$' | tr '\t' '\n' > "$o/map_ref.faa.tmp"
+        mv "$o/map_ref.faa.tmp" "$o/map_ref.faa"
+    fi
     [[ -s $o.maphits.parquet ]] || $PY "$L/zymo_lookup.py" maphits --sample "$o.sample.parquet" --map "${maps[@]}" \
-        --ref "$o/map.ref.faa" --out "$o"
-    [[ -s $o/map.ref.dmnd ]] || d makedb --in "$O/map.ref.faa" --db "$O/map.ref" --threads "$t"
+        --ref "$o/map_ref.faa" --out "$o"
+    [[ -s $o/map_ref.dmnd ]] || d makedb --in "$O/map_ref.faa" --db "$O/map_ref" --threads "$t"
     [[ -s $o.maphits.dmnd ]] || d makedb --in "$out/$s.maphits.faa" --db "$out/$s.maphits" --threads "$t"
-    [[ -s $o/Bmap.tsv ]] || d blastp --db "$O/map.ref.dmnd" --query "$out/$s.genes.faa" --threads "$t" --sensitive \
+    [[ -s $o/Bmap.tsv ]] || d blastp --db "$O/map_ref.dmnd" --query "$out/$s.genes.faa" --threads "$t" --sensitive \
         --max-target-seqs 25 "${FMT[@]}" sstart send slen bitscore --out "$O/Bmap.tsv"
     [[ -s $o/Cmap.tsv ]] || d blastp --db "$out/$s.maphits.dmnd" --query "$out/$s.genes.faa" --threads "$t" \
         --sensitive --max-target-seqs 0 "${FMT[@]}" sstart send slen bitscore --out "$O/Cmap.tsv"
