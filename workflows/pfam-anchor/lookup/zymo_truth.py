@@ -135,12 +135,6 @@ def score(calls, rg, truth, unique=True, classes=None):
     domains_ = sets.group_by("gene", "pfam").agg(similarity=pl.col("similarity").max())
     any_sets = sets.select("gene", "pfam", "protein")
     if "proteins" in calls.columns:  # the tie-break's candidates; without them, the call alone
-        cand = (
-            calls.select("qid", protein="proteins")
-            .explode("protein", empty_as_null=True)
-            .drop_nulls()
-            .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64))
-        )
         if classes is not None and classes.height:
             # a truth protein that is some class's equivalent counts as the class's listed
             # member: the truth is small, a read's candidates times their equivalents is not
@@ -156,6 +150,18 @@ def score(calls, rg, truth, unique=True, classes=None):
             any_sets = pl.concat(
                 [any_sets, any_sets.join(eq, on="protein").select("gene", "pfam", protein="rep")]
             ).unique()
+        # only candidates that are some domain's truth can count, so keep those while streaming:
+        # every called read's candidates at once ran a full-depth sample out of 64 GB (Codon,
+        # 2026-12-07); the truth is a few thousand proteins
+        cand = (
+            calls.lazy()
+            .select("qid", protein="proteins")
+            .explode("protein", empty_as_null=True)
+            .drop_nulls()
+            .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64))
+            .join(any_sets.lazy().select("protein").unique(), on="protein", how="semi")
+            .collect(engine="streaming")
+        )
     else:
         cand = calls.select("qid", "protein")
     on = rg.join(calls.select("qid", "pfam", "protein"), on="qid").join(
