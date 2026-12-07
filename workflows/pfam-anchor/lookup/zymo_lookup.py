@@ -107,7 +107,13 @@ def tsv(path: Path, cols: list[str]) -> pl.DataFrame:
         has_header=False,
         new_columns=cols,
         raise_if_empty=False,
-        schema_overrides={cols[0]: pl.String, cols[1]: pl.String},
+        # floats named: DIAMOND writes 200 and 90.9 alike; inference from the first rows saw ints
+        schema_overrides={
+            cols[0]: pl.String,
+            cols[1]: pl.String,
+            "pident": pl.Float64,
+            "bits": pl.Float64,
+        },
     )
 
 
