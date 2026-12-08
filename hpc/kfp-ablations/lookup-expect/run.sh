@@ -17,7 +17,7 @@
 #   ZYMO=../lookup-zymo/results   its <sample>.sample.parquet (the sampled reads) and <sample>/map_ref.faa
 #   CALLS='NAME=<path>/{s}.calls.parquet ...'   a gather's calls (pair, mate, protein) to score too, {s} the sample
 #   GATHER=1  SCALES='0.25 0.5'  WEIGHTS='1 3 10'   map_gather.py's grid (GATHER=0: none); --mem is for it: about
-#             80 bytes a map line (a 20M-pair run at 15 lines a mate is 600M lines)
+#             50 bytes a map line at the peak (a 50M-pair run at 10 lines a mate is 1G lines, 50 GB)
 #   SAMPLES='ERR2984773 SRR12324253 SRR12829160 ERR2935805'
 # Reads ../reads/<sample>_{1,2}.fastq.gz (fetched from ENA once, common.sh). Read, in results/:
 #   expect.tsv                  every sample and method: right, wrong_place, tied, below_tie, not_hit,

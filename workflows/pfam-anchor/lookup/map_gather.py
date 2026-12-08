@@ -15,21 +15,25 @@ the sampled few alone (hpc/kfp-ablations/lookup-expect, scored by zymo_expect.py
           map4_sS           within WIDE (4) bits of the mate's best, the protein em_flat gives
                             most mates: the abundance tie-break with the map's counts, not the
                             lookup's
-        On ERR2984773's 20k sampled pairs alone (2026-12-08), em_lookup was 78.6-78.9% right at
-        S 0.25-0.5 and W 3-10, against 77.5% for the lookup's tie-break within 4 bits.
+        On ERR2984773 (2026-12-08): on its 20k sampled pairs alone em_lookup was 78.6-78.9% right
+        at S 0.25-0.5 and W 3-10; over all 8.8M pairs em_flat_s0.25 was 81.6%, em_lookup 78.7-80.2%
+        and the lookup's tie-break within 4 bits 77.0%.
         and PREFIX.gather.json: mates, lines, proteins, iterations
   map_gather.py check
 
-Clean lines only (zymo_lookup.clean). A mate is (pair, mate), pair as zymo_lookup.PAIR (the read's
-id less /1, /2, _1 or _2), hashed to 64 bits to hold hundreds of millions of lines; a collision
-merges two mates, at 1e8 mates about one in 1e11 pairs of them.
+Clean lines only (zymo_lookup.clean), each mate's best per protein. A mate is a query of one map
+file: DIAMOND writes a query's lines together, so mates are numbered by runs of the query as the
+file streams. About 50 bytes a line at the peak (np.unique over the proteins), 32 in the EM: a 50M-
+pair run at 10 lines a mate (1G lines) fits in 64 GB.
 """
 
 import argparse
+import itertools
 import json
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -48,16 +52,33 @@ def pair_of(q: pl.Expr) -> pl.Expr:
     return q.str.replace(r"(?:/[12]|_[12])$", "")
 
 
-def lines(paths: list[Path]) -> pl.DataFrame:
-    """(h, mate, protein, bits): each mate's clean lines, its best per protein."""
-    parts = []
-    for mate, path in enumerate(paths, 1):
-        z = subprocess.Popen(["gzip", "-dc", str(path)], stdout=subprocess.PIPE)
+def chunks(path: Path) -> Iterator[bytes]:
+    """CHUNK lines at a time, cut between two queries, never inside one."""
+    with subprocess.Popen(["gzip", "-dc", str(path)], stdout=subprocess.PIPE) as z:
         assert z.stdout is not None
-        while True:
-            buf = b"".join(z.stdout.readline() for _ in range(CHUNK))
-            if not buf:
-                break
+        carry: list[bytes] = []
+        while more := list(itertools.islice(z.stdout, CHUNK)):
+            lines = carry + more
+            q = lines[-1].split(b"\t", 1)[0] + b"\t"
+            k = len(lines)
+            while k and lines[k - 1].startswith(q):
+                k -= 1
+            carry = lines[k:]
+            if k:
+                yield b"".join(lines[:k])
+        if carry:
+            yield b"".join(carry)
+    if z.returncode:
+        raise RuntimeError(f"gzip -dc {path}: exit {z.returncode}")
+
+
+def lines(paths: list[Path], pairs: pl.Series):
+    """m (mate), protein and gap (bits under the mate's best) over every line, and the lines of
+    the pairs in pairs: (i, pair, mate, protein, gap), i the line's index."""
+    ms, ps, gs, want = [], [], [], []
+    nm = n = 0
+    for mate, path in enumerate(paths, 1):
+        for buf in chunks(path):
             d = pl.read_csv(
                 buf,
                 separator="\t",
@@ -68,109 +89,114 @@ def lines(paths: list[Path]) -> pl.DataFrame:
                 infer_schema=False,
                 quote_char=None,
             )
-            parts.append(
+            d = (
                 d.filter(~pl.col("btop").str.replace_all(r"\d+", "").str.contains(UNCLEAN))
+                .with_columns(m=(pl.col("q") != pl.col("q").shift()).fill_null(True).cum_sum())
+                .group_by("m", "q", "protein")
+                .agg(pl.col("bits").cast(pl.Float32).max())
+                .with_columns(
+                    m=(pl.col("m").cast(pl.Int64) - 1 + nm).cast(pl.Int32),
+                    gap=pl.col("bits") - pl.col("bits").max().over("m"),
+                )
+            )
+            if not d.height:
+                continue
+            want.append(
+                d.with_row_index("i", offset=n)
+                .filter(pair_of(pl.col("q")).is_in(pairs.implode()))
                 .select(
-                    h=pair_of(pl.col("q")).hash(seed=0),
+                    pl.col("i").cast(pl.Int64),
+                    pair=pair_of(pl.col("q")),
                     mate=pl.lit(mate, pl.Int8),
                     protein="protein",
-                    bits=pl.col("bits").cast(pl.Float32),
+                    gap="gap",
                 )
-                .group_by("h", "mate", "protein")
-                .agg(pl.col("bits").max())
             )
-        if z.wait():
-            raise RuntimeError(f"gzip -dc {path}: exit {z.returncode}")
-    # a mate's lines can straddle two chunks
-    return pl.concat(parts).group_by("h", "mate", "protein").agg(pl.col("bits").max())
+            ms.append(d["m"].to_numpy())
+            ps.append(d["protein"].to_numpy())
+            gs.append(d["gap"].to_numpy())
+            nm, n = int(d["m"].max()) + 1, n + d.height
+    return np.concatenate(ms), np.concatenate(ps), np.concatenate(gs), pl.concat(want)
 
 
-def em(m: np.ndarray, p: np.ndarray, like: np.ndarray, prior: np.ndarray, iters: int):
-    """pi over proteins (in mates) and each line's posterior w, with prior pseudo-mates added at
-    every step; stops when pi moves under 1e-6 of a mate."""
-    nm = int(m.max()) + 1
+def em(m, p, like, prior, nm: int, iters: int):
+    """pi over proteins (in mates) and each line's posterior w (float32, in place of a float64
+    copy a line), with prior pseudo-mates added at every step; stops when pi moves under a
+    thousandth of a mate (float32 posteriors summed over millions of mates are not finer)."""
     pi = np.full(prior.size, nm / prior.size) + prior
-    w = like
+    w = np.empty_like(like)
     for i in range(iters):
-        w = like * pi[p]
-        w /= np.bincount(m, w, minlength=nm)[m]
+        np.multiply(like, pi.astype(np.float32)[p], out=w)
+        tot = np.bincount(m, w, minlength=nm)
+        tot[tot == 0] = 1  # every line of the mate underflowed: leave it at 0
+        np.divide(w, tot.astype(np.float32)[m], out=w)
         new = np.bincount(p, w, minlength=pi.size) + prior
-        if np.abs(new - pi).max() < 1e-6:
+        if np.abs(new - pi).max() < 1e-3:
             return new, w, i + 1
         pi = new
     return pi, w, iters
 
 
-def gather(
-    x: pl.DataFrame,
-    n0: pl.DataFrame,
-    scales: list[float],
-    weights: list[float],
-    iters: int,
-    want: pl.DataFrame,
-):
-    """The methods' calls for the mates in want (h, mate), and run figures."""
-    # int32 indices and float32 gaps: a full-depth sample runs to hundreds of millions of lines
-    x = x.with_columns(
-        m=((pl.col("h").rank("dense") - 1) * 2 + pl.col("mate") - 1).cast(pl.Int32),
-        p=(pl.col("protein").rank("dense") - 1).cast(pl.Int32),
+def gather(m, protein, gap, want, n0, scales, weights, iters):
+    """The methods' calls (pair, mate, protein) for the mates in want, and run figures."""
+    uniq, p = np.unique(protein, return_inverse=True)
+    del protein
+    p = p.astype(np.int32)
+    nm = int(m[-1]) + 1
+    look = (
+        pl.DataFrame({"protein": uniq})
+        .join(n0, on="protein", how="left", maintain_order="left")["n"]
+        .fill_null(0)
+        .to_numpy()
+        + 1.0
     )
-    m, p = x["m"].to_numpy(), x["p"].to_numpy()
-    m = np.unique(m, return_inverse=True)[1].astype(np.int32)  # mates with no clean line: none
-    gap = (x["bits"] - x.select(pl.col("bits").max().over("m"))["bits"]).to_numpy()
-    prot = x.select("p", "protein").unique().sort("p")
-    nm = int(m.max()) + 1
-    look = prot.join(n0, on="protein", how="left")["n"].fill_null(0).to_numpy() + 1.0
     look /= look.sum()
-    out, info = {}, {"mates": nm, "lines": x.height, "proteins": prot.height}
-    keep = (
-        x.select("h", "mate", "protein", "bits", "p")
-        .with_row_index("i")
-        .join(want, on=["h", "mate"], how="semi")
-    )
-    idx, kp = keep["i"].to_numpy(), keep["p"].to_numpy()
-    order = ["w", "bits", "protein"], [True, True, False]
+    info = {"mates": nm, "lines": int(m.size), "proteins": int(uniq.size)}
+    idx, kp = want["i"].to_numpy(), p[want["i"].to_numpy()]
+    out = {}
+
+    def pick(score):
+        k = want.with_columns(w=pl.Series(score))
+        k = k.sort(["w", "gap", "protein"], descending=[True, True, False])
+        return k.group_by("pair", "mate").first().select("pair", "mate", "protein")
+
     for sc in scales:
-        like = 2.0 ** (sc * gap.astype(np.float64))
-        priors = {f"em_flat_s{sc:g}": np.zeros(prot.height)}
+        like = np.exp2(np.float32(sc) * gap)
+        priors = {f"em_flat_s{sc:g}": np.zeros(uniq.size)}
         priors |= {f"em_lookup_s{sc:g}_w{wt:g}": look * wt * nm for wt in weights}
         for name, prior in priors.items():
-            pi, w, it = em(m, p, like, prior, iters)
+            pi, w, it = em(m, p, like, prior, nm, iters)
             info[f"{name}_iterations"] = it
-            k = keep.with_columns(w=pl.Series(w[idx]))
-            out[name] = k.sort(order[0], descending=order[1]).group_by("h", "mate").first()
+            out[name] = pick(w[idx])
             if name.startswith("em_flat"):
-                k = keep.with_columns(w=pl.Series(pi[kp]))  # the protein's mates, not this one's
-                k = k.filter(pl.col("bits") >= pl.col("bits").max().over("h", "mate") - WIDE)
-                out[f"map4_s{sc:g}"] = (
-                    k.sort(order[0], descending=order[1]).group_by("h", "mate").first()
-                )
+                # the protein's mates, not this mate's posterior, among lines within WIDE bits
+                out[f"map4_s{sc:g}"] = pick(np.where(gap[idx] >= -WIDE, pi[kp], -1.0))
+        del like
     return out, info
 
 
 def run(a: argparse.Namespace) -> None:
-    pairs = pl.read_parquet(a.pairs, columns=["pair"]).unique()
-    want = pairs.with_columns(h=pl.col("pair").hash(seed=0))
-    want = pl.concat([want.with_columns(mate=pl.lit(i, pl.Int8)) for i in (1, 2)])
+    pairs = pl.read_parquet(a.pairs, columns=["pair"])["pair"].unique()
     classes = pl.read_parquet(a.classes) if a.classes else None
     n0 = abundance(a.lookup_reads, classes)
-    x = lines(a.map)
-    out, info = gather(x, n0, a.scale, a.prior_weight, a.iters, want.select("h", "mate"))
+    m, protein, gap, want = lines(a.map, pairs)
+    out, info = gather(m, protein, gap, want, n0, a.scale, a.prior_weight, a.iters)
     for name, c in out.items():
-        c.join(want, on=["h", "mate"]).select("pair", "mate", "protein").write_parquet(
-            f"{a.out}.gather_{name}.parquet"
-        )
+        c.write_parquet(f"{a.out}.gather_{name}.parquet")
     Path(f"{a.out}.gather.json").write_text(json.dumps(info, indent=1))
     print(json.dumps(info), file=sys.stderr)
 
 
 def check() -> None:
     """Two proteins, 1 and 2, tie on every mate but one, where 1 is 10 bits better: the sample
-    holds 1 more often, so every tied mate goes to 1. Mate r3/2's only line has a frameshift."""
+    holds 1 more often, so every tied mate goes to 1. Mate r3/2's only line has a frameshift.
+    Chunks of 2 lines cut r1/1's lines from r2/1's, never inside a query."""
+    global CHUNK
     rows = {
         1: [
             ("r1/1", 1, 50.0, "30"),
             ("r1/1", 2, 50.0, "30"),
+            ("r1/1", 2, 20.0, "30"),
             ("r2/1", 1, 60.0, "30"),
             ("r2/1", 2, 50.0, "30"),
             ("r3/1", 1, 40.0, "30"),
@@ -178,6 +204,7 @@ def check() -> None:
         ],
         2: [("r1/2", 2, 60.0, "30"), ("r1/2", 1, 59.5, "30"), ("r3/2", 2, 60.0, "3/A26")],
     }
+    CHUNK = 2
     with tempfile.TemporaryDirectory() as d:
         paths = []
         for mate, rs in rows.items():
@@ -187,24 +214,16 @@ def check() -> None:
             )
             subprocess.run(["gzip", str(f)], check=True)
             paths.append(Path(f"{f}.gz"))
-        x = lines(paths)
-        assert x.height == 8, x  # r3/2's frameshifted line dropped
-        want = pl.DataFrame(
-            {"pair": ["r1", "r1", "r2", "r3"], "mate": [1, 2, 1, 1]},
-            schema_overrides={"mate": pl.Int8},
-        )
-        want = want.with_columns(h=pl.col("pair").hash(seed=0))
-        n0 = pl.DataFrame({"protein": [2], "n": [100]}, schema_overrides={"protein": pl.Int64})
-        out, info = gather(x, n0, [1.0], [1.0], 200, want.select("h", "mate"))
+        assert [c.count(b"\n") for c in chunks(paths[0])] == [3, 2, 2]
+        m, protein, gap, want = lines(paths, pl.Series(["r1", "r2", "r3"]))
+    assert m.size == 8 and sorted(set(m)) == [0, 1, 2, 3], m  # a best per protein, r3/2 dropped
+    assert want.height == 8, want
+    n0 = pl.DataFrame({"protein": [2], "n": [100]}, schema_overrides={"protein": pl.Int64})
+    out, info = gather(m, protein, gap, want, n0, [1.0], [1.0], 200)
     assert info["mates"] == 4 and info["proteins"] == 2, info
 
     def calls(name):
-        return dict(
-            out[name]
-            .join(want, on=["h", "mate"])
-            .select(pl.concat_str("pair", "mate"), "protein")
-            .rows()
-        )
+        return dict(out[name].select(pl.concat_str("pair", "mate"), "protein").rows())
 
     assert calls("em_flat_s1") == {"r11": 1, "r12": 1, "r21": 1, "r31": 1}, calls("em_flat_s1")
     assert calls("map4_s1") == {"r11": 1, "r12": 1, "r21": 1, "r31": 1}, calls("map4_s1")
