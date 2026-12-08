@@ -146,7 +146,7 @@ def place(sam: Path, gt: pl.DataFrame) -> pl.DataFrame:
             continue
         rs = int(f[3])
         re_ = rs - 1 + sum(int(n) for n, op in CIGAR.findall(f[5]) if op in "MDN=X")
-        starts, gl = idx[f[2]]
+        starts, gl = idx.get(f[2], ([], []))  # a contig with no CDS (B. subtilis' plasmid)
         i = bisect.bisect_right(starts, re_)
         # ponytail: looks back 50 genes for one holding the mate; a gene longer than its 50
         # successors' span is missed
