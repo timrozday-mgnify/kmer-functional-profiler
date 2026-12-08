@@ -281,11 +281,26 @@ def measure(a: argparse.Namespace) -> None:
         print(out)
 
 
+def clean(btop: str) -> bool:
+    """A DIAMOND line's alignment has no frameshift and no stop codon of the read facing an X of
+    the protein. On ERR2984773's sampled mates (2026-12-08), against a genome-window truth, a
+    mate's best line with a stop facing X only (5.6% of mates) was right 17% of the time, one
+    with a frameshift (2%) 27%, against 61% for lines without a stop: a wrong frame or non-coding
+    read aligned across a protein's X residues. A stop facing a real residue (2.5%) was right
+    56%, a sequencing error or a nonsense variant the pileup should see, so it stays; so does a
+    gene's own stop codon, past the protein's last residue and outside the alignment."""
+    pairs = re.sub(r"\d+", "", btop)  # btop: match counts, then (read, protein) residue pairs
+    if "/" in pairs or "\\" in pairs:
+        return False
+    return ("*", "X") not in zip(pairs[::2], pairs[1::2], strict=True)
+
+
 def map_hits(s: pl.DataFrame, paths: list[Path]) -> pl.DataFrame:
     """Each sampled read's mates in the map's DIAMOND lines (qseqid sseqid bitscore ... pident ...,
     kfp-pileup call's columns): per qid and mate, the best hit, its identity, and every hit within
     TIE bits of it. Streamed: a sample's map runs to hundreds of millions of lines, of which only
-    the sampled pairs' are kept. A mate with no hit has no row."""
+    the sampled pairs' are kept. A mate with no hit has no row. protein_clean and proteins_clean:
+    the same among the mate's clean lines only (clean()), null where it has none."""
     keep: dict[str, list[int]] = {}
     for q, r in s.select("qid", "read").iter_rows():
         keep.setdefault(PAIR.match(r).group(1), []).append(q)
@@ -295,7 +310,7 @@ def map_hits(s: pl.DataFrame, paths: list[Path]) -> pl.DataFrame:
             for line in f:
                 c = line.split("\t")
                 for q in keep.get(PAIR.match(c[0]).group(1), ()):
-                    rows.append((q, mate, c[1], float(c[2]), float(c[9])))
+                    rows.append((q, mate, c[1], float(c[2]), float(c[9]), clean(c[8])))
     d = pl.DataFrame(
         rows,
         schema={
@@ -304,28 +319,39 @@ def map_hits(s: pl.DataFrame, paths: list[Path]) -> pl.DataFrame:
             "hit": pl.String,
             "bits": pl.Float64,
             "pident": pl.Float64,
+            "clean": pl.Boolean,
         },
         orient="row",
     )
     by = ["qid", "mate"]
-    return (
-        d.filter(pl.col("bits") >= pl.col("bits").max().over(by) - TIE)
-        .sort("bits", "hit", descending=[True, False])
-        .group_by(by, maintain_order=True)
-        .agg(
-            protein=pl.col("hit").first(),
-            similarity=pl.col("pident").first() / 100,
-            proteins=pl.col("hit").unique().sort(),
+
+    def best(x: pl.DataFrame, sfx: str = "") -> pl.DataFrame:
+        return (
+            x.filter(pl.col("bits") >= pl.col("bits").max().over(by) - TIE)
+            .sort("bits", "hit", descending=[True, False])
+            .group_by(by, maintain_order=True)
+            .agg(
+                pl.col("hit").first().alias(f"protein{sfx}"),
+                (pl.col("pident").first() / 100).alias(f"similarity{sfx}"),
+                pl.col("hit").unique().sort().alias(f"proteins{sfx}"),
+            )
         )
-        .with_columns(ties=pl.col("proteins").list.len())
-    )
+
+    out = best(d).with_columns(ties=pl.col("proteins").list.len())
+    c = best(d.filter("clean"), "_clean").drop("similarity_clean")
+    return out.join(c, on=by, how="left")
 
 
 def maphits(a: argparse.Namespace) -> None:
     s = pl.read_parquet(a.sample)
     h = map_hits(s, a.map)
     h.write_parquet(f"{a.out}.maphits.parquet")
-    keep = set(h["proteins"].explode(empty_as_null=True).drop_nulls().to_list())
+    keep = set(
+        pl.concat([h["proteins"], h["proteins_clean"]])
+        .explode(empty_as_null=True)
+        .drop_nulls()
+        .to_list()
+    )
     n = 0
     with open(f"{a.out}.maphits.faa", "w") as f:
         for name, seq in fasta(a.ref, keep):
@@ -456,7 +482,9 @@ def check() -> None:
             p = Path(d) / f"r{m}.tsv.gz"
             with gzip.open(p, "wt") as f:
                 for q, h, bits, pid in lines:
-                    f.write(f"{q}\t{h}\t{bits}\t1\t30\t1\t30\t1\t30\t{pid}\t30\n")
+                    # r0/1's line to 10 reads a stop codon: not clean, so its clean best is 11
+                    bt = "5*X24" if (q, h) == ("r0/1", "10") else "30"
+                    f.write(f"{q}\t{h}\t{bits}\t1\t30\t1\t30\t1\t{bt}\t{pid}\t30\n")
             paths.append(p)
         h = map_hits(s, paths).sort("qid", "mate")
     assert h.select("qid", "mate", "protein", "ties").rows() == [
@@ -464,6 +492,11 @@ def check() -> None:
         (0, 2, "11", 1),
     ], h
     assert h["proteins"][0].to_list() == ["10", "11"] and abs(h["similarity"][0] - 0.99) < 1e-9
+    assert h["protein_clean"].to_list() == ["11", "11"], h
+    assert h["proteins_clean"][0].to_list() == ["11"], h
+    assert clean("12A-3") and clean("4\\-7") is False and clean("2/A9") is False
+    assert clean("7*X2") is False and clean("7X*2")  # a stop in the protein is not the read's
+    assert clean("7*Y2") and clean("3*Y4*X1") is False  # only a stop facing X counts
     m1 = score(map_rows(s, h, 1), rg, b, b).sort("qid")
     assert m1["right"].to_list() == [True, False, False]  # r1's mate 1 has no hit: wrong
     assert m1["right_any"].to_list() == [True, False, False]

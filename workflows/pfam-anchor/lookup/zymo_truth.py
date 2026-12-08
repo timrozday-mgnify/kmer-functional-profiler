@@ -22,6 +22,9 @@ protein (hpc/kfp-ablations/lookup-truth).
         mate has a hit; read_right(_any) counts mapped mates only, _of_called counts every read.
         With --lookup-reads, also "map mate M, abundance": a mate's call among its tied hits is
         the one the lookup called most in the sample (an equivalent takes its class's count).
+        Where maphits has proteins_clean, also "map mate M, clean" (and ", abundance"): the call
+        from lines with no frameshift and no read stop facing an X (zymo_lookup.clean); a mate
+        with none counts unmapped.
         PREFIX.map_truth_bins.tsv: per method and bin of the domain's similarity to its closest
         protein (SIM_LABELS), counts to pool over runs: called, reads (the map's: mapped),
         right, right_any
@@ -359,17 +362,27 @@ def map_score(calls, h, rg, truth, classes=None, abund=None, bins=None) -> list[
     if bins is not None:
         bins.append(by_similarity(per, "lookup"))
     rows = [{"method": "lookup", "mapped": 1.0, **{k: o[k] for k in keep}}]
-    for m in sorted(h["mate"].unique().to_list()):
-        hm = h.filter(pl.col("mate") == m).select(
+
+    def as_calls(x, sfx=""):
+        return x.drop_nulls(f"protein{sfx}").select(
             q,
-            protein=pl.col("protein").cast(pl.String).str.replace("^MGYP", "").cast(pl.Int64),
-            proteins=pl.col("proteins").list.eval(
+            protein=pl.col(f"protein{sfx}").cast(pl.String).str.replace("^MGYP", "").cast(pl.Int64),
+            proteins=pl.col(f"proteins{sfx}").list.eval(
                 pl.lit("MGYP") + pl.element().cast(pl.String).str.replace("^MGYP", "")
             ),
         )
-        ways = {f"map mate {m}": hm}
-        if abund is not None:
-            ways[f"map mate {m}, abundance"] = tie_break(hm, abund)
+
+    for m in sorted(h["mate"].unique().to_list()):
+        hm = h.filter(pl.col("mate") == m)
+        # clean: the call from lines with no frameshift, no read stop facing X (zymo_lookup.clean)
+        sets = {"": as_calls(hm)}
+        if "proteins_clean" in h.columns:
+            sets[", clean"] = as_calls(hm, "_clean")
+        ways = {}
+        for tag, x in sets.items():
+            ways[f"map mate {m}{tag}"] = x
+            if abund is not None:
+                ways[f"map mate {m}{tag}, abundance"] = tie_break(x, abund)
         for method, x in ways.items():
             mc = calls.select("qid", "pfam").join(x, on="qid")
             per, o = score(mc, rg, truth, unique=False, classes=classes)
@@ -516,6 +529,25 @@ def check() -> None:
     assert tb["method"] == "map mate 1, abundance", tb
     assert (raw["read_right"], raw["read_right_any"]) == (0.0, 1.0), raw
     assert (tb["read_right"], tb["read_right_any"]) == (1.0, 1.0), tb
+    # clean lines: read 2's best 21 (wrong) is on a line not clean, its clean best 20 (right);
+    # read 0 has no clean line, so counts unmapped there
+    h = pl.DataFrame(
+        {
+            "qid": [0, 2],
+            "mate": [1, 1],
+            "protein": ["10", "21"],
+            "proteins": [["10"], ["21"]],
+            "protein_clean": [None, "20"],
+            "proteins_clean": [None, ["20"]],
+        },
+        schema_overrides={"qid": pl.UInt32, "mate": pl.Int8, "proteins_clean": pl.List(pl.String)},
+    )
+    _, raw, cln = map_score(calls, h, rg, truth)
+    assert cln["method"] == "map mate 1, clean" and cln["mapped"] == 0.5, cln
+    assert (raw["read_right"], cln["read_right"], cln["read_right_of_called"]) == (0.5, 1.0, 0.5), (
+        raw,
+        cln,
+    )
     print("ok")
 
 
