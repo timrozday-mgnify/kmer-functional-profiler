@@ -21,7 +21,10 @@ protein (hpc/kfp-ablations/lookup-truth).
         lookup's own calls on the same reads alongside. mapped: the share of those reads whose
         mate has a hit; read_right(_any) counts mapped mates only, _of_called counts every read.
         With --lookup-reads, also "map mate M, abundance": a mate's call among its tied hits is
-        the one the lookup called most in the sample (an equivalent takes its class's count)
+        the one the lookup called most in the sample (an equivalent takes its class's count).
+        PREFIX.map_truth_bins.tsv: per method and bin of the domain's similarity to its closest
+        protein (SIM_LABELS), counts to pool over runs: called, reads (the map's: mapped),
+        right, right_any
   zymo_truth.py check   the self-check
 
 A read's gene: zymo_lookup.read_genes (DIAMOND, >= 95% identity over >= 95% of its residues). A
@@ -324,17 +327,37 @@ def score_cmd(a: argparse.Namespace) -> None:
     print(json.dumps({"sample": a.name, **out}, indent=1))
 
 
-def map_score(calls, h, rg, truth, classes=None, abund=None) -> list[dict]:
+# bins of a gene domain's similarity to its closest MGnify90 protein (score ratio, not AAI)
+SIM_BREAKS = [0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 0.99999]
+SIM_LABELS = ["<50", "50-60", "60-70", "70-80", "80-90", "90-95", "95-99", "99-100", "100"]
+
+
+def by_similarity(per, method):
+    """score()'s per-domain reads, right and right_any summed by the domain's similarity bin."""
+    import polars as pl
+
+    b = pl.col("similarity").cut(SIM_BREAKS, labels=SIM_LABELS, left_closed=True)
+    return (
+        per.group_by(sim_bin=b.cast(pl.String))
+        .agg(pl.col("reads", "right", "right_any").sum())
+        .with_columns(method=pl.lit(method))
+    )
+
+
+def map_score(calls, h, rg, truth, classes=None, abund=None, bins=None) -> list[dict]:
     """score()'s read figures for the lookup's calls and each mate's map hits on h's reads; with
-    abund (abundance()), each mate's again with its call by tie_break ("map mate M, abundance")."""
+    abund (abundance()), each mate's again with its call by tie_break ("map mate M, abundance").
+    bins, a list: gets by_similarity() of each, the map's reads being the mapped ones."""
     import polars as pl
 
     q = pl.col("qid").cast(pl.UInt32)
     calls = calls.with_columns(q).join(h.select(q).unique(), on="qid", how="semi")
     rg = rg.with_columns(q).join(calls.select("qid"), on="qid", how="semi")
     keep = ("reads_called", "reads_on_domain", "read_right", "read_right_any")
-    _, o = score(calls, rg, truth, unique=False, classes=classes)
+    per, o = score(calls, rg, truth, unique=False, classes=classes)
     base = o["reads_on_domain"]
+    if bins is not None:
+        bins.append(by_similarity(per, "lookup"))
     rows = [{"method": "lookup", "mapped": 1.0, **{k: o[k] for k in keep}}]
     for m in sorted(h["mate"].unique().to_list()):
         hm = h.filter(pl.col("mate") == m).select(
@@ -349,7 +372,9 @@ def map_score(calls, h, rg, truth, classes=None, abund=None) -> list[dict]:
             ways[f"map mate {m}, abundance"] = tie_break(hm, abund)
         for method, x in ways.items():
             mc = calls.select("qid", "pfam").join(x, on="qid")
-            _, o = score(mc, rg, truth, unique=False, classes=classes)
+            per, o = score(mc, rg, truth, unique=False, classes=classes)
+            if bins is not None:
+                bins.append(by_similarity(per, method))
             r = {"method": method, "mapped": mc.height / max(calls.height, 1)}
             r |= {k: o[k] for k in keep}
             for k in ("read_right", "read_right_any"):  # an unmapped mate counts as wrong
@@ -374,9 +399,19 @@ def mapscore_cmd(a: argparse.Namespace) -> None:
     truth = pl.concat([pl.read_parquet(t) for t in a.truth], how="diagonal_relaxed")
     cl = pl.read_parquet(a.classes) if a.classes and a.classes.exists() else None
     ab = abundance(a.lookup_reads, cl) if a.lookup_reads else None
-    rows = map_score(calls, pl.read_parquet(a.maphits), read_genes(a.read_hits), truth, cl, ab)
+    bins: list = []
+    h = pl.read_parquet(a.maphits)
+    rows = map_score(calls, h, read_genes(a.read_hits), truth, cl, ab, bins)
     out = pl.DataFrame([{"sample": a.name, **r} for r in rows], infer_schema_length=None)
     out.write_csv(f"{a.out}.map_truth.tsv", separator="\t", float_precision=4)
+    # per bin, counts to pool over runs: called (the lookup's reads on a domain of the bin), then
+    # per method its reads (the map's: mapped), right and right_any; a read counts for each of
+    # its gene domains, as score()'s per-domain table
+    b = pl.concat(bins)
+    called = b.filter(pl.col("method") == "lookup").select("sim_bin", called="reads")
+    b.join(called, on="sim_bin").select(
+        pl.lit(a.name).alias("sample"), "method", "sim_bin", "called", "reads", "right", "right_any"
+    ).sort("method", "sim_bin").write_csv(f"{a.out}.map_truth_bins.tsv", separator="\t")
     with pl.Config(tbl_cols=20, tbl_width_chars=200):
         print(out)
 
@@ -424,7 +459,13 @@ def check() -> None:
         },
         schema_overrides={"qid": pl.UInt32, "mate": pl.Int8},
     )
-    lk, m1, m2 = map_score(calls, h, rg, truth)
+    bins: list = []
+    lk, m1, m2 = map_score(calls, h, rg, truth, bins=bins)
+    # by similarity: g PF1 (1.0) holds reads 0 and 1, g PF2 (0.9) read 2; mate 1 maps 0 and 2
+    b = {(r["method"], r["sim_bin"]): (r["reads"], r["right"], r["right_any"])
+         for r in pl.concat(bins).to_dicts()}  # fmt: skip
+    assert b[("lookup", "100")] == (2, 1, 2) and b[("lookup", "90-95")] == (1, 0, 0), b
+    assert b[("map mate 1", "100")] == (1, 1, 1) and b[("map mate 1", "90-95")] == (1, 0, 1), b
     assert (lk["reads_on_domain"], lk["read_right"], lk["read_right_any"]) == (3, 1 / 3, 2 / 3), lk
     assert (m1["mapped"], m1["reads_on_domain"], m1["read_right"], m1["read_right_any"]) == (
         2 / 3,

@@ -24,7 +24,7 @@
 #   SAMPLES='ERR2984773 ...' (the six Zymo runs by default)
 #   LOOKUP=<dir> OUT=results-<name>  `sbatch run.sh score` on lookup-profile's calls in LOOKUP (the truth as built)
 #   mapscore: kap map against the same truth, on the reads lookup-zymo sampled (ZYMO=../lookup-zymo/results, its
-#   <sample>.maphits.parquet), after score; OUT as score's. Writes OUT/map_truth.tsv (zymo_truth.py's docstring)
+#   <sample>.maphits.parquet), after score; OUT as score's. Writes OUT/map_truth.tsv and OUT/map_truth_bins.tsv (zymo_truth.py's docstring)
 # Read, in results/:
 #   summary.tsv              every sample: recall_1, recall_10 (and _any: a read's candidates), read_right,
 #                            precision (distinct proteins called), precision_reads, precision_gene_reads,
@@ -133,7 +133,9 @@ mapscore)  # kap map held to the same truth, on lookup-zymo's sampled reads: `OU
             --classes "$RESULTS/$s/function-summary/pfam/${s}_pfam_lookup.classes.parquet" \
             --lookup-reads "$RESULTS/$s/function-summary/pfam/${s}_pfam_lookup.reads.parquet"
     done
-    { head -1 -q "$O"/*.map_truth.tsv | head -1; tail -q -n +2 "$O"/*.map_truth.tsv; } > "$O/map_truth.tsv"
+    for t in map_truth map_truth_bins; do
+        { head -1 -q "$O"/*."$t".tsv | head -1; tail -q -n +2 "$O"/*."$t".tsv; } > "$O/$t.tsv"
+    done
     echo finished
     ;;
 *) echo "run.sh [setup|part|score|mapscore]" >&2; exit 1 ;;
