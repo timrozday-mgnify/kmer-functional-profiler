@@ -66,6 +66,7 @@ B_COLS = [
 ]
 SIM_BINS = [0.7, 0.9, 0.99999]
 PAIR = re.compile(r"^(\S*?)(?:/[12]|_[12])?(?:\s|$)")  # mapref.PAIR: a read's pair id
+WIDE = 4.0  # bits: the wider window an abundance tie-break picks from (zymo_expect.py's bench)
 TIE = 1.0  # bits: a mate's hits this close to its best are its candidates (mapref.TIE)
 SIM_LABELS = ["<.7", ".7-.9", ".9-1", "1"]
 
@@ -300,7 +301,8 @@ def map_hits(s: pl.DataFrame, paths: list[Path]) -> pl.DataFrame:
     kfp-pileup call's columns): per qid and mate, the best hit, its identity, and every hit within
     TIE bits of it. Streamed: a sample's map runs to hundreds of millions of lines, of which only
     the sampled pairs' are kept. A mate with no hit has no row. protein_clean and proteins_clean:
-    the same among the mate's clean lines only (clean()), null where it has none."""
+    the same among the mate's clean lines only (clean()), null where it has none;
+    proteins_clean_w4: its clean lines within WIDE bits of their best."""
     keep: dict[str, list[int]] = {}
     for q, r in s.select("qid", "read").iter_rows():
         keep.setdefault(PAIR.match(r).group(1), []).append(q)
@@ -325,9 +327,9 @@ def map_hits(s: pl.DataFrame, paths: list[Path]) -> pl.DataFrame:
     )
     by = ["qid", "mate"]
 
-    def best(x: pl.DataFrame, sfx: str = "") -> pl.DataFrame:
+    def best(x: pl.DataFrame, sfx: str = "", window: float = TIE) -> pl.DataFrame:
         return (
-            x.filter(pl.col("bits") >= pl.col("bits").max().over(by) - TIE)
+            x.filter(pl.col("bits") >= pl.col("bits").max().over(by) - window)
             .sort("bits", "hit", descending=[True, False])
             .group_by(by, maintain_order=True)
             .agg(
@@ -339,7 +341,8 @@ def map_hits(s: pl.DataFrame, paths: list[Path]) -> pl.DataFrame:
 
     out = best(d).with_columns(ties=pl.col("proteins").list.len())
     c = best(d.filter("clean"), "_clean").drop("similarity_clean")
-    return out.join(c, on=by, how="left")
+    w = best(d.filter("clean"), "_clean_w4", WIDE).select(*by, "proteins_clean_w4")
+    return out.join(c, on=by, how="left").join(w, on=by, how="left")
 
 
 def maphits(a: argparse.Namespace) -> None:
@@ -347,7 +350,7 @@ def maphits(a: argparse.Namespace) -> None:
     h = map_hits(s, a.map)
     h.write_parquet(f"{a.out}.maphits.parquet")
     keep = set(
-        pl.concat([h["proteins"], h["proteins_clean"]])
+        pl.concat([h["proteins"], h["proteins_clean"], h["proteins_clean_w4"]])
         .explode(empty_as_null=True)
         .drop_nulls()
         .to_list()
@@ -494,6 +497,7 @@ def check() -> None:
     assert h["proteins"][0].to_list() == ["10", "11"] and abs(h["similarity"][0] - 0.99) < 1e-9
     assert h["protein_clean"].to_list() == ["11", "11"], h
     assert h["proteins_clean"][0].to_list() == ["11"], h
+    assert h["proteins_clean_w4"][1].to_list() == ["11"], h  # 12 is 10 bits below
     assert clean("12A-3") and clean("4\\-7") is False and clean("2/A9") is False
     assert clean("7*X2") is False and clean("7X*2")  # a stop in the protein is not the read's
     assert clean("7*Y2") and clean("3*Y4*X1") is False  # only a stop facing X counts

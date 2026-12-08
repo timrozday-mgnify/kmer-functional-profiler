@@ -25,6 +25,8 @@ protein (hpc/kfp-ablations/lookup-truth).
         Where maphits has proteins_clean, also "map mate M, clean" (and ", abundance"): the call
         from lines with no frameshift and no read stop facing an X (zymo_lookup.clean); a mate
         with none counts unmapped.
+        Where it has proteins_clean_w4, also "map mate M, clean, abundance, 4 bits": that
+        tie-break among the clean hits within 4 bits of the best (zymo_lookup.WIDE).
         PREFIX.map_truth_bins.tsv: per method and bin of the domain's similarity to its closest
         protein (SIM_LABELS), counts to pool over runs: called, reads (the map's: mapped),
         right, right_any
@@ -383,6 +385,11 @@ def map_score(calls, h, rg, truth, classes=None, abund=None, bins=None) -> list[
             ways[f"map mate {m}{tag}"] = x
             if abund is not None:
                 ways[f"map mate {m}{tag}, abundance"] = tie_break(x, abund)
+        if abund is not None and "proteins_clean_w4" in h.columns:
+            # the same tie-break among clean hits within WIDE bits (4), not TIE: on ERR2984773's
+            # genome-expected bench (zymo_expect.py, 2026-12-08) 77.5% right against 75.3%
+            w4 = as_calls(hm.with_columns(proteins_clean=pl.col("proteins_clean_w4")), "_clean")
+            ways[f"map mate {m}, clean, abundance, 4 bits"] = tie_break(w4, abund)
         for method, x in ways.items():
             mc = calls.select("qid", "pfam").join(x, on="qid")
             per, o = score(mc, rg, truth, unique=False, classes=classes)
@@ -548,6 +555,16 @@ def check() -> None:
         raw,
         cln,
     )
+    # 4 bits: read 2's clean hits within 1 bit are 21 alone (wrong); within 4, 20 too, which the
+    # lookup called more (5 against 1): right
+    h = h.with_columns(
+        protein_clean=pl.Series(["10", "21"]),
+        proteins_clean=pl.Series([["10"], ["21"]]),
+        proteins_clean_w4=pl.Series([["10"], ["20", "21"]]),
+    )
+    rows = {r["method"]: r for r in map_score(calls, h, rg, truth, classes=cl, abund=ab)}
+    assert rows["map mate 1, clean, abundance"]["read_right"] == 0.5, rows
+    assert rows["map mate 1, clean, abundance, 4 bits"]["read_right"] == 1.0, rows
     print("ok")
 
 
