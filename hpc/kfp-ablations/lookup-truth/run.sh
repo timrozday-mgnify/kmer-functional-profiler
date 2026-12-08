@@ -130,7 +130,8 @@ mapscore)  # kap map held to the same truth, on lookup-zymo's sampled reads: `OU
         [[ -s $Z/$s.maphits.parquet ]] || { echo "$s: no $Z/$s.maphits.parquet: run lookup-zymo with the map first" >&2; exit 1; }
         $PY "$L/zymo_truth.py" mapscore --calls "$O/$s.calls.parquet" --read-hits "$O/$s.A.tsv" \
             --truth "results/truth/$b.reads.parquet" --maphits "$Z/$s.maphits.parquet" --name "$s" --out "$O/$s" \
-            --classes "$RESULTS/$s/function-summary/pfam/${s}_pfam_lookup.classes.parquet"
+            --classes "$RESULTS/$s/function-summary/pfam/${s}_pfam_lookup.classes.parquet" \
+            --lookup-reads "$RESULTS/$s/function-summary/pfam/${s}_pfam_lookup.reads.parquet"
     done
     { head -1 -q "$O"/*.map_truth.tsv | head -1; tail -q -n +2 "$O"/*.map_truth.tsv; } > "$O/map_truth.tsv"
     echo finished

@@ -14,11 +14,14 @@ protein (hpc/kfp-ablations/lookup-truth).
         PREFIX.summary.tsv, PREFIX.domains.parquet
   zymo_truth.py mapscore --calls PREFIX.calls.parquet --read-hits A.tsv --truth T.reads.parquet
                         --maphits Z.maphits.parquet --name S --out PREFIX [--classes ...]
+                        [--lookup-reads S_pfam_lookup.reads.parquet]
         PREFIX.map_truth.tsv: kap map held to score's truth, on the reads lookup-zymo sampled (its
         maphits: each mate's best map hit and the hits within TIE bits). A mate's best hit is
         its call and its tied hits its candidates; its family is the read's lookup call's. The
         lookup's own calls on the same reads alongside. mapped: the share of those reads whose
-        mate has a hit; read_right(_any) counts mapped mates only, _of_called counts every read
+        mate has a hit; read_right(_any) counts mapped mates only, _of_called counts every read.
+        With --lookup-reads, also "map mate M, abundance": a mate's call among its tied hits is
+        the one the lookup called most in the sample (an equivalent takes its class's count)
   zymo_truth.py check   the self-check
 
 A read's gene: zymo_lookup.read_genes (DIAMOND, >= 95% identity over >= 95% of its residues). A
@@ -129,6 +132,60 @@ def truth_sets(t):
     )
 
 
+def class_members(classes):
+    """(grp, protein) as ints: each class's listed protein (grp) and every member, itself too."""
+    import polars as pl
+
+    rep = pl.col("protein").str.slice(4).cast(pl.Int64)
+    return pl.concat(
+        [
+            classes.select(grp=rep, protein=rep),
+            classes.select(grp=rep, protein=pl.col("equivalents"))
+            .explode("protein", empty_as_null=True)
+            .drop_nulls()
+            .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64)),
+        ]
+    ).unique()
+
+
+def abundance(reads, classes=None):
+    """(protein, n) as ints: the lookup's calls per protein over the whole sample (bundle.py's
+    PREFIX.reads.parquet), a class's members each taking its listed protein's count, as the map's
+    reference holds them all and no read tells them apart."""
+    import polars as pl
+
+    n = (
+        pl.scan_parquet(reads)
+        .select(protein=pl.col("protein").str.slice(4).cast(pl.Int64))
+        .drop_nulls()
+        .group_by("protein")
+        .agg(n=pl.len())
+        .collect(engine="streaming")
+    )
+    if classes is None or not classes.height:
+        return n
+    eq = class_members(classes).join(n, left_on="grp", right_on="protein").select("protein", "n")
+    return pl.concat([n, eq]).group_by("protein").agg(pl.col("n").max())
+
+
+def tie_break(hm, abund):
+    """Each mate's call among its hits within TIE (proteins): the one the lookup called most in the
+    sample (abund), as the lookup's own tie-break by abundance; on a draw, DIAMOND's best hit."""
+    import polars as pl
+
+    pick = (
+        hm.select("qid", best="protein", c="proteins")
+        .explode("c", empty_as_null=True)
+        .with_columns(pl.col("c").str.slice(4).cast(pl.Int64))
+        .join(abund, left_on="c", right_on="protein", how="left")
+        .with_columns(pl.col("n").fill_null(0), first=pl.col("c") == pl.col("best"))
+        .sort(["n", "first", "c"], descending=[True, True, False])
+        .group_by("qid", maintain_order=True)
+        .agg(protein=pl.col("c").first())
+    )
+    return hm.drop("protein").join(pick, on="qid").select(hm.columns)
+
+
 def score(calls, rg, truth, unique=True, classes=None):
     """Per gene domain, and the sample's figures (a dict). unique: also recall_N_unique,
     read_right_unique and read_right_any_unique, from the reads that match one gene only: a read of
@@ -146,16 +203,7 @@ def score(calls, rg, truth, unique=True, classes=None):
         # a truth protein counts with its whole class (the listed member and its equivalents),
         # which no read tells apart: the map's reference holds every member, so its hit may be
         # any of them. The truth is small, a read's candidates times their equivalents is not
-        rep = pl.col("protein").str.slice(4).cast(pl.Int64)
-        members = pl.concat(
-            [
-                classes.select(grp=rep, protein=rep),
-                classes.select(grp=rep, protein=pl.col("equivalents"))
-                .explode("protein", empty_as_null=True)
-                .drop_nulls()
-                .with_columns(pl.col("protein").str.slice(4).cast(pl.Int64)),
-            ]
-        ).unique()
+        members = class_members(classes)
         any_sets = pl.concat(
             [
                 any_sets,
@@ -276,8 +324,9 @@ def score_cmd(a: argparse.Namespace) -> None:
     print(json.dumps({"sample": a.name, **out}, indent=1))
 
 
-def map_score(calls, h, rg, truth, classes=None) -> list[dict]:
-    """score()'s read figures for the lookup's calls and each mate's map hits on h's reads."""
+def map_score(calls, h, rg, truth, classes=None, abund=None) -> list[dict]:
+    """score()'s read figures for the lookup's calls and each mate's map hits on h's reads; with
+    abund (abundance()), each mate's again with its call by tie_break ("map mate M, abundance")."""
     import polars as pl
 
     q = pl.col("qid").cast(pl.UInt32)
@@ -295,16 +344,17 @@ def map_score(calls, h, rg, truth, classes=None) -> list[dict]:
                 pl.lit("MGYP") + pl.element().cast(pl.String).str.replace("^MGYP", "")
             ),
         )
-        mc = calls.select("qid", "pfam").join(hm, on="qid")
-        _, o = score(mc, rg, truth, unique=False, classes=classes)
-        r = {
-            "method": f"map mate {m}",
-            "mapped": mc.height / max(calls.height, 1),
-            **{k: o[k] for k in keep},
-        }
-        for k in ("read_right", "read_right_any"):  # an unmapped mate counts as wrong
-            r[f"{k}_of_called"] = o[k] * o["reads_on_domain"] / max(base, 1)
-        rows.append(r)
+        ways = {f"map mate {m}": hm}
+        if abund is not None:
+            ways[f"map mate {m}, abundance"] = tie_break(hm, abund)
+        for method, x in ways.items():
+            mc = calls.select("qid", "pfam").join(x, on="qid")
+            _, o = score(mc, rg, truth, unique=False, classes=classes)
+            r = {"method": method, "mapped": mc.height / max(calls.height, 1)}
+            r |= {k: o[k] for k in keep}
+            for k in ("read_right", "read_right_any"):  # an unmapped mate counts as wrong
+                r[f"{k}_of_called"] = o[k] * o["reads_on_domain"] / max(base, 1)
+            rows.append(r)
     return rows
 
 
@@ -323,7 +373,8 @@ def mapscore_cmd(a: argparse.Namespace) -> None:
     )
     truth = pl.concat([pl.read_parquet(t) for t in a.truth], how="diagonal_relaxed")
     cl = pl.read_parquet(a.classes) if a.classes and a.classes.exists() else None
-    rows = map_score(calls, pl.read_parquet(a.maphits), read_genes(a.read_hits), truth, cl)
+    ab = abundance(a.lookup_reads, cl) if a.lookup_reads else None
+    rows = map_score(calls, pl.read_parquet(a.maphits), read_genes(a.read_hits), truth, cl, ab)
     out = pl.DataFrame([{"sample": a.name, **r} for r in rows], infer_schema_length=None)
     out.write_csv(f"{a.out}.map_truth.tsv", separator="\t", float_precision=4)
     with pl.Config(tbl_cols=20, tbl_width_chars=200):
@@ -399,6 +450,31 @@ def check() -> None:
     assert (m["read_right"], m["read_right_any"]) == (0.0, 0.0), m
     _, m = map_score(calls, h, rg, truth, classes=cl)
     assert (m["read_right"], m["read_right_any"]) == (1.0, 1.0), m
+    # tie-break: read 0's mate ties 10 and 12 (DIAMOND's best 12), read 2's 20 and 21 (best 21).
+    # The lookup called 12 twice, 16 nine times (10 an equivalent of it), 20 five times, 21 once:
+    # by abundance read 0 takes 10 and read 2 takes 20, both truths
+    import tempfile
+
+    cl = pl.DataFrame({"protein": ["MGYP16"], "equivalents": [["MGYP10"]]})
+    with tempfile.TemporaryDirectory() as d:
+        lk_reads = f"{d}/reads.parquet"
+        pl.DataFrame(
+            {"protein": ["MGYP12"] * 2 + ["MGYP16"] * 9 + ["MGYP20"] * 5 + ["MGYP21"]}
+        ).write_parquet(lk_reads)
+        ab = abundance(lk_reads, cl)
+    h = pl.DataFrame(
+        {
+            "qid": [0, 2],
+            "mate": [1, 1],
+            "protein": ["12", "21"],
+            "proteins": [["10", "12"], ["20", "21"]],
+        },
+        schema_overrides={"qid": pl.UInt32, "mate": pl.Int8},
+    )
+    _, raw, tb = map_score(calls, h, rg, truth, classes=cl, abund=ab)
+    assert tb["method"] == "map mate 1, abundance", tb
+    assert (raw["read_right"], raw["read_right_any"]) == (0.0, 1.0), raw
+    assert (tb["read_right"], tb["read_right_any"]) == (1.0, 1.0), tb
     print("ok")
 
 
@@ -428,6 +504,9 @@ def main() -> None:
     m.add_argument("--truth", type=Path, nargs="+", required=True)
     m.add_argument(
         "--maphits", type=Path, required=True, help="lookup-zymo's PREFIX.maphits.parquet"
+    )
+    m.add_argument(
+        "--lookup-reads", type=Path, help="the lookup's PREFIX.reads.parquet: abundance tie-break"
     )
     m.add_argument("--name", required=True)
     m.add_argument("--out", required=True)
