@@ -578,7 +578,11 @@ def _read_inputs(
         pl.read_csv(
             ref_dir / REFS,
             separator="\t",
-            schema_overrides={"cluster_rep": pl.String, "protein_id": pl.String},
+            schema_overrides={
+                "cluster_rep": pl.String,
+                "protein_id": pl.String,
+                "seq_id": pl.String,
+            },
         )
         .with_row_index("seq")
         .with_columns(pl.col("unit").cast(pl.UInt32))

@@ -203,7 +203,9 @@ def route(
     params = json.loads((Path(index_dir) / "meta.json").read_text())["params"]
     if params["alphabet"] == "dna":
         raise ValueError("routing is for amino-acid references (DIAMOND); bwa-mem2 is not routed")
-    refs = pl.read_csv(ref / REFS, separator="\t", infer_schema_length=None)
+    refs = pl.read_csv(
+        ref / REFS, separator="\t", infer_schema_length=None, schema_overrides={"seq_id": pl.String}
+    )
     sequences = dict(read_fasta(ref / REF_FASTA))
     block = blocks(refs, block_letters)
     seqs, seq_block = routing_sequences(ref, refs, sequences, block)

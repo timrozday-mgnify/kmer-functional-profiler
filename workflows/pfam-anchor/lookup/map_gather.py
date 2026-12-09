@@ -5,6 +5,7 @@ the sampled few alone (hpc/kfp-ablations/lookup-expect, scored by zymo_expect.py
                     --lookup-reads S_pfam_lookup.reads.parquet
                     --classes S_pfam_lookup.classes.parquet
                     --out PREFIX [--scale 0.25 0.5] [--prior-weight 1 3 10] [--iters 100 ...]
+                    [--joint]
         PREFIX.gather_<method>.parquet (pair, mate, protein) for the pairs in --pairs (the bench's
         sampled pairs), one file a method, for each scale S and prior weight W:
           em_flat_sS        P(protein | mate) ~ pi * 2^(S * bits), pi started flat, re-estimated
@@ -12,6 +13,10 @@ the sampled few alone (hpc/kfp-ablations/lookup-expect, scored by zymo_expect.py
           em_lookup_sS_wW   the same with the lookup's counts (plus one) as a prior: pseudo-mates
                             added at every step, W times the sample's mates in all (a start alone
                             fades: the EM converges to em_flat's answer)
+          em_joint_sS       (--joint) em_flat with a pair as one unit over the proteins both
+                            its mates have lines on (joint()); on the 20k sampled pairs alone
+                            69.8% right against em_flat's 69.5%, split same-gene pairs 1.1%
+                            against 4.2% (2026-12-09)
           map4_sS           within WIDE (4) bits of the mate's best, the protein em_flat gives
                             most mates: the abundance tie-break with the map's counts, not the
                             lookup's
@@ -63,7 +68,72 @@ def lines(paths: list[Path], pairs: pl.Series):
         .join(wm.select("m", "mate", pair=pair_of(pl.col("read"))), on="m")
         .select("i", "pair", "mate", "protein", "gap")
     )
-    return m, protein, gap, want
+    return m, protein, gap, want, names
+
+
+def joint(m, protein, gap, names, pairs, scales, iters):
+    """em_joint_sS's calls (pair, mate, protein) for the pairs in pairs, and run figures: a pair
+    whose two mates have clean lines on a protein in common is one unit, P(protein | pair) ~ pi *
+    2^(S * (gap1 + gap2)) over those proteins (to the pair's best); every other mate is a unit of
+    its own, as em_flat. Both mates of a pair unit get its call."""
+    pid = names.select(pair_of(pl.col("read")).rank("dense").cast(pl.Int64) - 1).to_series()
+    code = pl.DataFrame({"pair": pair_of(names["read"]), "pc": pid}).unique("pc")
+    pid, mate = pid.to_numpy(), names["mate"].to_numpy()
+    d = pl.DataFrame({"m": m, "protein": protein, "gap": gap, "pc": pid[m], "mate": mate[m]})
+    j = (
+        d.filter(pl.col("mate") == 1)
+        .join(d.filter(pl.col("mate") == 2), on=["pc", "protein"])
+        .select("pc", "protein", g=pl.col("gap") + pl.col("gap_right"))
+        .with_columns(pl.col("g") - pl.col("g").max().over("pc"))
+    )
+    npairs = int(pid.max()) + 1 if pid.size else 0
+    single = d.filter(~pl.col("pc").is_in(j["pc"].unique().implode()))
+    u = pl.concat(
+        [
+            j.select("pc", "protein", "g", unit=pl.col("pc"), mate=pl.lit(0, pl.Int8)),
+            single.select(
+                "pc", "protein", g="gap", unit=npairs + pl.col("m").cast(pl.Int64), mate="mate"
+            ),
+        ]
+    )
+    del d, j, single
+    _, uid = np.unique(u["unit"].to_numpy(), return_inverse=True)
+    uniq, p = np.unique(u["protein"].to_numpy(), return_inverse=True)
+    nu = int(uid.max()) + 1
+    wanted = code.filter(pl.col("pair").is_in(pairs.implode()))["pc"]
+    idx = np.flatnonzero(u["pc"].is_in(wanted.implode()).to_numpy())
+    want = u[idx].with_columns(uid=pl.Series(uid[idx]))
+    g = u["g"].to_numpy().astype(np.float32)
+    del u
+    out, info = {}, {}
+    for sc in scales:
+        like = np.exp2(np.float32(sc) * g)
+        for k, _, w, ll, it in map_em(
+            uid.astype(np.int32), p.astype(np.int32), like, np.zeros(uniq.size), nu, iters
+        ):
+            sfx = f"_it{k}" if len(iters) > 1 else ""
+            name = f"em_joint_s{sc:g}{sfx}"
+            info[name] = {"iterations": it, "loglik": ll, "units": nu}
+            best = (
+                want.with_columns(w=pl.Series(w[idx]))
+                .sort(["w", "g", "protein"], descending=[True, True, False])
+                .group_by("uid")
+                .first()
+            )
+            both = best.filter(pl.col("mate") == 0)
+            out[name] = (
+                pl.concat(
+                    [
+                        both.with_columns(mate=pl.lit(1, pl.Int8)),
+                        both.with_columns(mate=pl.lit(2, pl.Int8)),
+                        best.filter(pl.col("mate") != 0),
+                    ]
+                )
+                .join(code, on="pc")
+                .select("pair", "mate", "protein")
+            )
+        del like
+    return out, info
 
 
 def gather(m, protein, gap, want, n0, scales, weights, iters):
@@ -110,8 +180,12 @@ def run(a: argparse.Namespace) -> None:
     pairs = pl.read_parquet(a.pairs, columns=["pair"])["pair"].unique()
     classes = pl.read_parquet(a.classes) if a.classes else None
     n0 = abundance(a.lookup_reads, classes)
-    m, protein, gap, want = lines(a.map, pairs)
+    m, protein, gap, want, names = lines(a.map, pairs)
     out, info = gather(m, protein, gap, want, n0, a.scale, a.prior_weight, a.iters)
+    if a.joint:
+        jo, ji = joint(m, protein, gap, names, pairs, a.scale, a.iters)
+        out |= jo
+        info |= ji
     for name, c in out.items():
         c.write_parquet(f"{a.out}.gather_{name}.parquet")
     Path(f"{a.out}.gather.json").write_text(json.dumps(info, indent=1))
@@ -145,7 +219,7 @@ def check() -> None:
             subprocess.run(["gzip", str(f)], check=True)
             paths.append(Path(f"{f}.gz"))
         assert [c.count(b"\n") for c in map_chunks(paths[0])] == [3, 2, 2]
-        m, protein, gap, want = lines(paths, pl.Series(["r1", "r2", "r3"]))
+        m, protein, gap, want, names = lines(paths, pl.Series(["r1", "r2", "r3"]))
     assert m.size == 8 and sorted(set(m)) == [0, 1, 2, 3], m  # a best per protein, r3/2 dropped
     assert want.height == 8, want
     n0 = pl.DataFrame({"protein": [2], "n": [100]}, schema_overrides={"protein": pl.Int64})
@@ -167,6 +241,12 @@ def check() -> None:
     assert out2["em_flat_s1_it200"].sort(BY).equals(out["em_flat_s1"].sort(BY))
     assert info2["em_flat_s1_it1"]["iterations"] == 1, info2
     assert info2["em_flat_s1_it200"]["iterations"] == info["em_flat_s1"]["iterations"] < 200, info2
+    # joint: r1's mates share 1 and 2 (2 is 0.5 bits better over both), one unit, one protein;
+    # r2/2 and r3/2 have no clean line, so r2/1 and r3/1 are units of their own
+    jo, ji = joint(m, protein, gap, names, pl.Series(["r1", "r2", "r3"]), [1.0], [200])
+    jc = dict(jo["em_joint_s1"].select(pl.concat_str("pair", "mate"), "protein").rows())
+    assert set(jc) == {"r11", "r12", "r21", "r31"} and jc["r11"] == jc["r12"], jc
+    assert jc["r21"] == 1 and ji["em_joint_s1"]["units"] == 3, (jc, ji)
     print("ok")
 
 
@@ -182,7 +262,8 @@ def main() -> None:
     r.add_argument("--classes", type=Path)
     r.add_argument("--scale", type=float, nargs="+", default=[0.25, 0.5])
     r.add_argument("--iters", type=int, nargs="+", default=[100])
-    r.add_argument("--prior-weight", type=float, nargs="+", default=[1.0, 3.0, 10.0])
+    r.add_argument("--prior-weight", type=float, nargs="*", default=[1.0, 3.0, 10.0])
+    r.add_argument("--joint", action="store_true", help="also em_joint_sS (pairs as units)")
     r.add_argument("--out", required=True)
     sub.add_parser("check")
     a = ap.parse_args()
