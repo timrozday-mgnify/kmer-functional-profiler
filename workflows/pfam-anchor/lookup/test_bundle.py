@@ -482,4 +482,33 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (r / "out/S.faa").read_text() == ">1\nMKV\n>7\nMA*\n", (r / "out/S.faa").read_text()
     info = json.loads((r / "out/S.json").read_text())
     assert info == {"proteins": 6, "written": 2, "residues": 6, "dropped": 4}, info
+
+    # gather: proteins 1 and 2 tie on every mate but r2/1, where 1 is 10 bits better, so the
+    # sample holds 1 more often and the ties go to it; r1/1's second line to 2 counts once; r3/2's
+    # only line has a frameshift, so r3/2 is no mate
+    def map_file(rows):
+        f = r / f"map{len(list(r.glob('map*')))}.tsv"
+        f.write_text(
+            "".join(f"{q}\t{p}\t{b}\t1\t30\t1\t30\t1\t{bt}\t99\t30\n" for q, p, b, bt in rows)
+        )
+        subprocess.run(["gzip", f], check=True)
+        return f"{f}.gz"
+
+    m1 = map_file(
+        [("r1/1", 1, 50, "30"), ("r1/1", 2, 50, "30"), ("r1/1", 2, 20, "30"),
+         ("r2/1", 1, 60, "30"), ("r2/1", 2, 50, "30"), ("r3/1", 2, 40, "30"), ("r3/1", 1, 40, "30")]
+    )  # fmt: skip
+    m2 = map_file([("r1/2", 2, 60, "30"), ("r1/2", 1, 59.5, "30"), ("r3/2", 2, 60, "3/A26")])
+    run("gather", "--map", m1, m2, "--out", r / "G", "--scale", 1, "--iters", 200)
+    info = json.loads((r / "G.summary.json").read_text())
+    assert info["mates"] == 4 and info["lines"] == 8 and info["iterations"] < 200, info
+    calls = pl.read_parquet(r / "G.calls.parquet")
+    got = {(q, mt): p for q, mt, p in calls.select("read", "mate", "protein").rows()}
+    assert got == {("r1/1", 1): 1, ("r2/1", 1): 1, ("r3/1", 1): 1, ("r1/2", 2): 1}, got
+    prot = pl.read_csv(r / "G.proteins.tsv", separator="\t")
+    assert prot["protein"].to_list()[0] == 1 and prot["calls"].to_list()[0] == 4, prot
+    assert abs(prot["mates"].sum() - 4) < 0.01, prot
+    # a sample whose every line is unclean: no mates, the outputs still written
+    run("gather", "--map", map_file([("r9/1", 1, 60, "3/A26")]), "--out", r / "E")
+    assert pl.read_parquet(r / "E.calls.parquet").height == 0
 print("all bundle tests pass")

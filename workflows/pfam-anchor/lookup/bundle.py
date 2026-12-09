@@ -13,6 +13,8 @@
   bundle.py reference --reads S_pfam_lookup.reads.parquet... --release DIR --out-dir DIR
                     [--floor 0.4]   each sample's mapping reference (kap map), in one scan of
                     the release: DIR/<S>.faa
+  bundle.py gather  --map S_pfam_map.r1.tsv.gz [r2] --out PREFIX [--scale 0.25] [--iters 400]
+                    kap map's gather: each mate to one protein, by an EM over every map line
 
 A bundle:
   manifest.json   format, releases, flank, collapse, schemes, and each file's bytes and SHA-256
@@ -48,12 +50,14 @@ protein's equivalents in such a group.
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import shutil
 import struct
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -740,6 +744,161 @@ def reference(a: argparse.Namespace) -> None:
     cache.unlink()
 
 
+# kap map's gather (gather): a btop pair (read, protein) with a stop of the read facing X, or a
+# frameshift, makes a line unclean (zymo_lookup.clean); lines read MAP_CHUNK at a time
+UNCLEAN = r"[/\\]|^(?:..)*\*X"
+MAP_CHUNK = 5_000_000
+
+
+def map_chunks(path: Path) -> Iterator[bytes]:
+    """A map file's lines, MAP_CHUNK at a time, cut between two queries, never inside one."""
+    with subprocess.Popen(["gzip", "-dc", str(path)], stdout=subprocess.PIPE) as z:
+        assert z.stdout is not None
+        carry: list[bytes] = []
+        while more := list(itertools.islice(z.stdout, MAP_CHUNK)):
+            lines = carry + more
+            q = lines[-1].split(b"\t", 1)[0] + b"\t"
+            k = len(lines)
+            while k and lines[k - 1].startswith(q):
+                k -= 1
+            carry = lines[k:]
+            if k:
+                yield b"".join(lines[:k])
+        if carry:
+            yield b"".join(carry)
+    if z.returncode:
+        raise RuntimeError(f"gzip -dc {path}: exit {z.returncode}")
+
+
+def map_lines(paths: list[Path]):
+    """Every clean line of a sample's map files (mate 1, then 2), each mate's best per protein:
+    m (the mate, int32), protein (int64) and gap (bits under the mate's best, float32), and the
+    mates (m, read, mate). A mate is a query of one file: DIAMOND writes a query's lines together,
+    so mates are numbered by runs of the query as the file streams. About 16 bytes a line, and 50
+    at gather's peak (np.unique over the proteins)."""
+    ms, ps, gs, names = [], [], [], []
+    nm = 0
+    for mate, path in enumerate(paths, 1):
+        for buf in map_chunks(path):
+            d = pl.read_csv(
+                buf,
+                separator="\t",
+                has_header=False,
+                columns=[0, 1, 2, 8],
+                new_columns=["q", "protein", "bits", "btop"],
+                schema_overrides={"q": pl.String, "protein": pl.Int64, "bits": pl.Float32},
+                infer_schema=False,
+                quote_char=None,
+            )
+            d = (
+                d.filter(~pl.col("btop").str.replace_all(r"\d+", "").str.contains(UNCLEAN))
+                .with_columns(m=(pl.col("q") != pl.col("q").shift()).fill_null(True).cum_sum())
+                .group_by("m", "q", "protein")
+                .agg(pl.col("bits").cast(pl.Float32).max())
+                .with_columns(
+                    m=(pl.col("m").cast(pl.Int64) - 1 + nm).cast(pl.Int32),
+                    gap=pl.col("bits") - pl.col("bits").max().over("m"),
+                )
+            )
+            if not d.height:
+                continue
+            names.append(
+                d.group_by("m")
+                .agg(read=pl.col("q").first())
+                .with_columns(mate=pl.lit(mate, pl.Int8))
+            )
+            ms.append(d["m"].to_numpy())
+            ps.append(d["protein"].to_numpy())
+            gs.append(d["gap"].to_numpy())
+            nm = int(d["m"].max()) + 1
+    if not ms:
+        z = np.zeros(0, np.int32)
+        return (
+            z,
+            z.astype(np.int64),
+            z.astype(np.float32),
+            pl.DataFrame(schema={"m": pl.Int32, "read": pl.String, "mate": pl.Int8}),
+        )
+    return np.concatenate(ms), np.concatenate(ps), np.concatenate(gs), pl.concat(names).sort("m")
+
+
+def map_em(m, p, like, prior, nm: int, marks: list[int]):
+    """P(protein | mate) ~ pi * like, pi re-estimated over every mate. At each iteration count in
+    marks: (count, pi over proteins (in mates), each line's posterior w (float32, in place of a
+    float64 copy a line), the log-likelihood, the iterations run), with prior pseudo-mates added at
+    every step. Stops when pi moves under a thousandth of a mate (float32 posteriors summed over
+    millions of mates are not finer); the marks past it get that answer. w is one array, rewritten:
+    use it before the next."""
+    pi = np.full(prior.size, nm / max(prior.size, 1)) + prior
+    w = np.empty_like(like)
+    for i in range(1, max(marks) + 1):
+        np.multiply(like, pi.astype(np.float32)[p], out=w)
+        tot = np.bincount(m, w, minlength=nm)
+        tot[tot == 0] = 1  # every line of the mate underflowed: leave it at 0
+        ll = float(np.log(tot).sum() - nm * np.log(pi.sum()))
+        np.divide(w, tot.astype(np.float32)[m], out=w)
+        new = np.bincount(p, w, minlength=pi.size) + prior
+        done = np.abs(new - pi).max() < 1e-3
+        pi = new
+        for k in sorted(marks):
+            if k == i or (done and k > i):
+                yield k, pi, w, ll, i
+        if done:
+            return
+
+
+def gather(a: argparse.Namespace) -> None:
+    """kap map's gather: an EM over the sample's every clean map line, each mate to one protein.
+    PREFIX.proteins.tsv (protein, mates: pi, the EM's share of mates; calls: mates called to it),
+    PREFIX.calls.parquet (read, mate, protein, share: its posterior, gap: its bits under the mate's
+    best line) and PREFIX.summary.json. The protein the mate's posterior is highest on, then its
+    best bits, then the lower id. On the Zymo mocks' genome-expected bench (zymo_expect.py, 4
+    runs, 2026-12-09) scale 0.25 and 400 iterations were 73-96% right, against 64-96% for the
+    lookup's counts within 4 bits; 1000 iterations gained under 0.1 point more."""
+    m, protein, gap, names = map_lines(a.map)
+    uniq, p = np.unique(protein, return_inverse=True)
+    del protein
+    p = p.astype(np.int32)
+    nm = names.height
+    like = np.exp2(np.float32(a.scale) * gap)
+    info = {"mates": nm, "lines": int(m.size), "proteins": int(uniq.size)}
+    if nm:
+        _, pi, w, ll, it = next(map_em(m, p, like, np.zeros(uniq.size), nm, [a.iters]))
+        info |= {"iterations": it, "loglik": ll}
+        del like
+        best = np.zeros(nm, np.float32)
+        np.maximum.at(best, m, w)
+        c = np.flatnonzero(w == best[m])  # each mate's top lines (several where tied)
+        calls = (
+            pl.DataFrame({"m": m[c], "protein": uniq[p[c]], "share": w[c], "gap": gap[c]})
+            .sort(["m", "gap", "protein"], descending=[False, True, False])
+            .unique("m", keep="first", maintain_order=True)
+        )
+        del m, p, gap, w
+        calls = names.join(calls, on="m", maintain_order="left")
+        n = calls.group_by("protein").len("calls")
+    else:
+        pi = np.zeros(0)
+        calls = names.with_columns(
+            protein=pl.lit(None, pl.Int64),
+            share=pl.lit(None, pl.Float32),
+            gap=pl.lit(None, pl.Float32),
+        )
+        n = pl.DataFrame(schema={"protein": pl.Int64, "calls": pl.UInt32})
+    calls.select("read", "mate", "protein", "share", "gap").write_parquet(f"{a.out}.calls.parquet")
+    (
+        pl.DataFrame({"protein": uniq, "mates": pi})
+        .join(n, on="protein", how="left")
+        .with_columns(pl.col("calls").fill_null(0))
+        .filter(pl.col("mates") >= 0.5 / max(nm, 1))
+        .sort(["mates", "protein"], descending=[True, False])
+        .write_csv(f"{a.out}.proteins.tsv", separator="\t", float_precision=3)
+    )
+    info |= {"scale": a.scale, "max_iterations": a.iters}
+    Path(f"{a.out}.summary.json").write_text(json.dumps(info, indent=1))
+    print(json.dumps(info))
+
+
 def summarise(x: pl.DataFrame, m: dict, out: str, floor: float) -> None:
     """PREFIX.reads.parquet (every alignment's call), PREFIX.<scheme>.tsv, PREFIX.summary.json."""
     x.write_parquet(f"{out}.reads.parquet")
@@ -880,6 +1039,14 @@ def main() -> None:
     )
     rf.add_argument("--out-dir", type=Path, required=True)
     rf.add_argument("--floor", type=float, default=0.4)
+    ga = sub.add_parser("gather")
+    ga.set_defaults(run=gather)
+    ga.add_argument("--map", type=Path, nargs="+", required=True, help="S_pfam_map.r1.tsv.gz [r2]")
+    ga.add_argument("--out", required=True)
+    ga.add_argument(
+        "--scale", type=float, default=0.25, help="P(protein | mate) ~ pi * 2^(scale * bits)"
+    )
+    ga.add_argument("--iters", type=int, default=400)
     a = p.parse_args()
     a.run(a)
 
