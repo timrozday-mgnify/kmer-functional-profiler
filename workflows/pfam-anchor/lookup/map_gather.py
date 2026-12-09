@@ -4,7 +4,7 @@ the sampled few alone (hpc/kfp-ablations/lookup-expect, scored by zymo_expect.py
   map_gather.py run --map S_pfam_map.r1.tsv.gz [r2] --pairs PREFIX.lines.parquet
                     --lookup-reads S_pfam_lookup.reads.parquet
                     --classes S_pfam_lookup.classes.parquet
-                    --out PREFIX [--scale 0.25 0.5] [--prior-weight 1 3 10] [--iters 100]
+                    --out PREFIX [--scale 0.25 0.5] [--prior-weight 1 3 10] [--iters 100 ...]
         PREFIX.gather_<method>.parquet (pair, mate, protein) for the pairs in --pairs (the bench's
         sampled pairs), one file a method, for each scale S and prior weight W:
           em_flat_sS        P(protein | mate) ~ pi * 2^(S * bits), pi started flat, re-estimated
@@ -18,7 +18,11 @@ the sampled few alone (hpc/kfp-ablations/lookup-expect, scored by zymo_expect.py
         On ERR2984773 (2026-12-08): on its 20k sampled pairs alone em_lookup was 78.6-78.9% right
         at S 0.25-0.5 and W 3-10; over all 8.8M pairs em_flat_s0.25 was 81.6%, em_lookup 78.7-80.2%
         and the lookup's tie-break within 4 bits 77.0%.
-        and PREFIX.gather.json: mates, lines, proteins, iterations
+        With several --iters, each method's calls at each, PREFIX.gather_<method>_it<N>.parquet
+        (one EM run a method, its answer taken at each count).
+        On ERR2984773's sampled pairs alone, 25 to 2000 iterations were 69.4-69.5% right (em_flat
+        s0.25), the log-likelihood flat from 200 (2026-12-09).
+        and PREFIX.gather.json: mates, lines, proteins, each method's iterations and log-likelihood
   map_gather.py check
 
 Clean lines only (zymo_lookup.clean), each mate's best per protein. A mate is a query of one map
@@ -44,6 +48,7 @@ from zymo_lookup import WIDE  # noqa: E402
 from zymo_truth import abundance  # noqa: E402
 
 CHUNK = 5_000_000  # lines read at a time
+BY = ["pair", "mate"]
 # a btop pair (read, protein) with a stop of the read facing X, or a frameshift: zymo_lookup.clean
 UNCLEAN = r"[/\\]|^(?:..)*\*X"
 
@@ -119,22 +124,28 @@ def lines(paths: list[Path], pairs: pl.Series):
     return np.concatenate(ms), np.concatenate(ps), np.concatenate(gs), pl.concat(want)
 
 
-def em(m, p, like, prior, nm: int, iters: int):
-    """pi over proteins (in mates) and each line's posterior w (float32, in place of a float64
-    copy a line), with prior pseudo-mates added at every step; stops when pi moves under a
-    thousandth of a mate (float32 posteriors summed over millions of mates are not finer)."""
+def em(m, p, like, prior, nm: int, marks: list[int]):
+    """At each iteration count in marks: (count, pi over proteins (in mates), each line's
+    posterior w (float32, in place of a float64 copy a line), the log-likelihood, the iterations
+    run), with prior pseudo-mates added at every step. Stops when pi moves under a thousandth of a
+    mate (float32 posteriors summed over millions of mates are not finer); the marks past it get
+    that answer. w is one array, rewritten: use it before the next."""
     pi = np.full(prior.size, nm / prior.size) + prior
     w = np.empty_like(like)
-    for i in range(iters):
+    for i in range(1, max(marks) + 1):
         np.multiply(like, pi.astype(np.float32)[p], out=w)
         tot = np.bincount(m, w, minlength=nm)
         tot[tot == 0] = 1  # every line of the mate underflowed: leave it at 0
+        ll = float(np.log(tot).sum() - nm * np.log(pi.sum()))
         np.divide(w, tot.astype(np.float32)[m], out=w)
         new = np.bincount(p, w, minlength=pi.size) + prior
-        if np.abs(new - pi).max() < 1e-3:
-            return new, w, i + 1
+        done = np.abs(new - pi).max() < 1e-3
         pi = new
-    return pi, w, iters
+        for k in sorted(marks):
+            if k == i or (done and k > i):
+                yield k, pi, w, ll, i
+        if done:
+            return
 
 
 def gather(m, protein, gap, want, n0, scales, weights, iters):
@@ -165,12 +176,14 @@ def gather(m, protein, gap, want, n0, scales, weights, iters):
         priors = {f"em_flat_s{sc:g}": np.zeros(uniq.size)}
         priors |= {f"em_lookup_s{sc:g}_w{wt:g}": look * wt * nm for wt in weights}
         for name, prior in priors.items():
-            pi, w, it = em(m, p, like, prior, nm, iters)
-            info[f"{name}_iterations"] = it
-            out[name] = pick(w[idx])
-            if name.startswith("em_flat"):
-                # the protein's mates, not this mate's posterior, among lines within WIDE bits
-                out[f"map4_s{sc:g}"] = pick(np.where(gap[idx] >= -WIDE, pi[kp], -1.0))
+            for k, pi, w, ll, it in em(m, p, like, prior, nm, iters):
+                # one mark: the names as they were; several: each mark's calls, _it<k>
+                sfx = f"_it{k}" if len(iters) > 1 else ""
+                info[f"{name}{sfx}"] = {"iterations": it, "loglik": ll}
+                out[f"{name}{sfx}"] = pick(w[idx])
+                if name.startswith("em_flat"):
+                    # the protein's mates, not this mate's posterior, among lines within WIDE bits
+                    out[f"map4_s{sc:g}{sfx}"] = pick(np.where(gap[idx] >= -WIDE, pi[kp], -1.0))
         del like
     return out, info
 
@@ -219,7 +232,7 @@ def check() -> None:
     assert m.size == 8 and sorted(set(m)) == [0, 1, 2, 3], m  # a best per protein, r3/2 dropped
     assert want.height == 8, want
     n0 = pl.DataFrame({"protein": [2], "n": [100]}, schema_overrides={"protein": pl.Int64})
-    out, info = gather(m, protein, gap, want, n0, [1.0], [1.0], 200)
+    out, info = gather(m, protein, gap, want, n0, [1.0], [1.0], [200])
     assert info["mates"] == 4 and info["proteins"] == 2, info
 
     def calls(name):
@@ -231,6 +244,12 @@ def check() -> None:
     assert calls("em_lookup_s1_w1") == {"r11": 2, "r12": 2, "r21": 1, "r31": 2}, calls(
         "em_lookup_s1_w1"
     )
+    # several marks: each one's calls, the ones past convergence its answer
+    out2, info2 = gather(m, protein, gap, want, n0, [1.0], [1.0], [1, 200])
+    assert set(out2) >= {"em_flat_s1_it1", "em_flat_s1_it200", "map4_s1_it200"}, out2.keys()
+    assert out2["em_flat_s1_it200"].sort(BY).equals(out["em_flat_s1"].sort(BY))
+    assert info2["em_flat_s1_it1"]["iterations"] == 1, info2
+    assert info2["em_flat_s1_it200"]["iterations"] == info["em_flat_s1"]["iterations"] < 200, info2
     print("ok")
 
 
@@ -245,7 +264,7 @@ def main() -> None:
     r.add_argument("--lookup-reads", type=Path, required=True)
     r.add_argument("--classes", type=Path)
     r.add_argument("--scale", type=float, nargs="+", default=[0.25, 0.5])
-    r.add_argument("--iters", type=int, default=100)
+    r.add_argument("--iters", type=int, nargs="+", default=[100])
     r.add_argument("--prior-weight", type=float, nargs="+", default=[1.0, 3.0, 10.0])
     r.add_argument("--out", required=True)
     sub.add_parser("check")

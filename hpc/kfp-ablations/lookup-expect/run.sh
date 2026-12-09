@@ -16,7 +16,8 @@
 #             <sample>_pfam_lookup.{reads,classes}.parquet
 #   ZYMO=../lookup-zymo/results   its <sample>.sample.parquet (the sampled reads) and <sample>/map_ref.faa
 #   CALLS='NAME=<path>/{s}.calls.parquet ...'   a gather's calls (pair, mate, protein) to score too, {s} the sample
-#   GATHER=1  SCALES='0.25 0.5'  WEIGHTS='1 3 10'   map_gather.py's grid (GATHER=0: none); --mem is for it: about
+#   GATHER=1  SCALES='0.25 0.5'  WEIGHTS='1 3 10'  ITERS=100   map_gather.py's grid (GATHER=0: none; ITERS='25 100 400'
+#             each method's calls at each count, gather_<method>_it<N>); --mem is for it: about
 #             50 bytes a map line at the peak (a 50M-pair run at 10 lines a mate is 1G lines, 50 GB)
 #   SAMPLES='ERR2984773 SRR12324253 SRR12829160 ERR2935805'
 # Reads ../reads/<sample>_{1,2}.fastq.gz (fetched from ENA once, common.sh). Read, in results/:
@@ -65,7 +66,7 @@ for s in $SAMPLES; do
         # shellcheck disable=SC2086  # the lists are words
         $PY "$G" run --map "$p"_map.r1.tsv.gz "$p"_map.r2.tsv.gz --pairs "$o.lines.parquet" \
             --lookup-reads "$p"_lookup.reads.parquet --classes "$p"_lookup.classes.parquet --out "$o" \
-            --scale ${SCALES:-0.25 0.5} --prior-weight ${WEIGHTS:-1 3 10}
+            --scale ${SCALES:-0.25 0.5} --prior-weight ${WEIGHTS:-1 3 10} --iters ${ITERS:-100}
     fi
     calls=()
     for c in ${CALLS:-}; do calls+=("${c//"{s}"/$s}"); done
