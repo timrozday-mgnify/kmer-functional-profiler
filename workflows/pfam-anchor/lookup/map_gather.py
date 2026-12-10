@@ -36,7 +36,9 @@ the sampled few alone (hpc/kfp-ablations/lookup-expect, scored by zymo_expect.py
   map_gather.py check
 
 The lines, mates and EM are bundle.py gather's (map_lines, map_em): clean lines only, each mate's
-best per protein, about 50 bytes a line at the peak.
+best per protein, about 50 bytes a line at the peak. bundle.py gather runs em_joint (pair_units),
+the best on ERR2984773 at full depth (2026-12-10): 82.5% right against em_flat's 81.8%, em_cover's
+81.3% and em_uniform's 80.6%.
 """
 
 import argparse
@@ -51,15 +53,11 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bundle  # noqa: E402
-from bundle import map_chunks, map_em, map_lines  # noqa: E402
+from bundle import map_chunks, map_em, map_lines, pair_of, pair_units  # noqa: E402
 from zymo_lookup import WIDE  # noqa: E402
 from zymo_truth import abundance  # noqa: E402
 
 BY = ["pair", "mate"]
-
-
-def pair_of(q: pl.Expr) -> pl.Expr:
-    return q.str.replace(r"(?:/[12]|_[12])$", "")
 
 
 def lines(paths: list[Path], pairs: pl.Series, positions: bool = False):
@@ -197,66 +195,32 @@ def cover(m, protein, gap, pos, plen_of, want, scales, iters):
 
 
 def joint(m, protein, gap, names, pairs, scales, iters):
-    """em_joint_sS's calls (pair, mate, protein) for the pairs in pairs, and run figures: a pair
-    whose two mates have clean lines on a protein in common is one unit, P(protein | pair) ~ pi *
-    2^(S * (gap1 + gap2)) over those proteins (to the pair's best); every other mate is a unit of
-    its own, as em_flat. Both mates of a pair unit get its call."""
-    pid = names.select(pair_of(pl.col("read")).rank("dense").cast(pl.Int64) - 1).to_series()
-    code = pl.DataFrame({"pair": pair_of(names["read"]), "pc": pid}).unique("pc")
-    pid, mate = pid.to_numpy(), names["mate"].to_numpy()
-    d = pl.DataFrame({"m": m, "protein": protein, "gap": gap, "pc": pid[m], "mate": mate[m]})
-    j = (
-        d.filter(pl.col("mate") == 1)
-        .join(d.filter(pl.col("mate") == 2), on=["pc", "protein"])
-        .select("pc", "protein", g=pl.col("gap") + pl.col("gap_right"))
-        .with_columns(pl.col("g") - pl.col("g").max().over("pc"))
+    """em_joint_sS's calls (pair, mate, protein) for the pairs in pairs, and run figures:
+    bundle.pair_units()' units (a pair whose two mates have clean lines on a protein in common
+    is one unit, P(protein | pair) ~ pi * 2^(S * (gap1 + gap2)) over those proteins; every other
+    mate a unit of its own, as em_flat), as bundle.py gather. Both mates of a pair unit get its
+    call."""
+    uniq, p = np.unique(protein, return_inverse=True)
+    uid, up, g, _, _, mate_unit, paired = pair_units(m, p.astype(np.int32), gap, names, uniq.size)
+    nu = paired.size
+    mates = names.select("mate", pair=pair_of(pl.col("read")), u=pl.Series(mate_unit)).filter(
+        pl.col("pair").is_in(pairs.implode())
     )
-    npairs = int(pid.max()) + 1 if pid.size else 0
-    single = d.filter(~pl.col("pc").is_in(j["pc"].unique().implode()))
-    u = pl.concat(
-        [
-            j.select("pc", "protein", "g", unit=pl.col("pc"), mate=pl.lit(0, pl.Int8)),
-            single.select(
-                "pc", "protein", g="gap", unit=npairs + pl.col("m").cast(pl.Int64), mate="mate"
-            ),
-        ]
-    )
-    del d, j, single
-    _, uid = np.unique(u["unit"].to_numpy(), return_inverse=True)
-    uniq, p = np.unique(u["protein"].to_numpy(), return_inverse=True)
-    nu = int(uid.max()) + 1
-    wanted = code.filter(pl.col("pair").is_in(pairs.implode()))["pc"]
-    idx = np.flatnonzero(u["pc"].is_in(wanted.implode()).to_numpy())
-    want = u[idx].with_columns(uid=pl.Series(uid[idx]))
-    g = u["g"].to_numpy().astype(np.float32)
-    del u
+    idx = np.flatnonzero(np.isin(uid, mates["u"].unique().to_numpy()))
     out, info = {}, {}
     for sc in scales:
         like = np.exp2(np.float32(sc) * g)
-        for k, _, w, ll, it in map_em(
-            uid.astype(np.int32), p.astype(np.int32), like, np.zeros(uniq.size), nu, iters
-        ):
+        for k, _, w, ll, it in map_em(uid, up, like, np.zeros(uniq.size), nu, iters):
             sfx = f"_it{k}" if len(iters) > 1 else ""
             name = f"em_joint_s{sc:g}{sfx}"
             info[name] = {"iterations": it, "loglik": ll, "units": nu}
             best = (
-                want.with_columns(w=pl.Series(w[idx]))
+                pl.DataFrame({"u": uid[idx], "protein": uniq[up[idx]], "w": w[idx], "g": g[idx]})
                 .sort(["w", "g", "protein"], descending=[True, True, False])
-                .group_by("uid")
+                .group_by("u")
                 .first()
             )
-            both = best.filter(pl.col("mate") == 0)
-            out[name] = (
-                pl.concat(
-                    [
-                        both.with_columns(mate=pl.lit(1, pl.Int8)),
-                        both.with_columns(mate=pl.lit(2, pl.Int8)),
-                        best.filter(pl.col("mate") != 0),
-                    ]
-                )
-                .join(code, on="pc")
-                .select("pair", "mate", "protein")
-            )
+            out[name] = mates.join(best, on="u").select("pair", "mate", "protein")
         del like
     return out, info
 

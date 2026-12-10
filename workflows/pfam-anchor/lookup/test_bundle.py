@@ -508,6 +508,10 @@ with tempfile.TemporaryDirectory() as tmp:
     prot = pl.read_csv(r / "G.proteins.tsv", separator="\t")
     assert prot["protein"].to_list()[0] == 1 and prot["calls"].to_list()[0] == 4, prot
     assert abs(prot["mates"].sum() - 4) < 0.01, prot
+    # r1's mates share 1 and 2: one unit, both mates with it; r1/2's gap is its own on 1
+    assert info["units"] == 3 and info["pair_units"] == 1, info
+    gaps = {(q, mt): gp for q, mt, gp in calls.select("read", "mate", "gap").rows()}
+    assert gaps[("r1/2", 2)] == -0.5 and gaps[("r1/1", 1)] == 0, gaps
     # a sample whose every line is unclean: no mates, the outputs still written
     run("gather", "--map", map_file([("r9/1", 1, 60, "3/A26")]), "--out", r / "E")
     assert pl.read_parquet(r / "E.calls.parquet").height == 0

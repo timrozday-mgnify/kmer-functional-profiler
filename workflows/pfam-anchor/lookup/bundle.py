@@ -876,38 +876,105 @@ def map_em(m, p, like, prior, nm: int, marks: list[int]):
             return
 
 
+def pair_of(q: pl.Expr) -> pl.Expr:
+    """A mate's pair: its read name less a /1, /2, _1 or _2 ending."""
+    return q.str.replace(r"(?:/[12]|_[12])$", "")
+
+
+def pair_units(m, p, gap, names, nprot: int):
+    """gather's units over map_lines' lines (m, p: a protein index under nprot, gap; names): a pair
+    whose two mates have clean lines on a protein in common is one unit over those proteins,
+    g = gap1 + gap2 (to the pair's best); every other mate is a unit of its own (g = its gap).
+    Per unit line: uid (int32), up (protein index), g, g1 and g2 (mate 1's and mate 2's own gap;
+    a lone mate's in g1, g2 NaN); per mate (names' order), mate_unit; per unit, paired. Joined with
+    np.intersect1d over pair * nprot + protein keys: about 64 bytes a line at the peak, map_lines'
+    arrays included (30 M synthetic lines, 2026-12-10)."""
+    pcm = names.select(pair_of(pl.col("read")).rank("dense").cast(pl.Int64) - 1).to_series()
+    pcm, mate = pcm.to_numpy(), names["mate"].to_numpy()
+    npairs, nm = (int(pcm.max()) + 1 if pcm.size else 0), pcm.size
+    n1 = int(np.searchsorted(mate[m] != 1, True))  # map_lines: mate 1's lines, then mate 2's
+    assert (mate[m[n1:]] != 1).all(), "mate 1's lines must come first"
+    key = pcm[m] * nprot + p
+    _, a, b = np.intersect1d(key[:n1], key[n1:], return_indices=True)
+    del key
+    b += n1
+    pc = pcm[m[a]]
+    g = gap[a] + gap[b]
+    top = np.full(npairs, -np.inf, np.float32)
+    np.maximum.at(top, pc, g)
+    g -= top[pc]
+    joined = np.zeros(npairs, bool)
+    joined[pc] = True
+    s = np.flatnonzero(~joined[pcm[m]])
+    owner = np.where(joined[pcm], pcm, npairs + np.arange(nm))  # each mate's unit, uncompressed
+    used = np.zeros(npairs + nm, bool)
+    used[owner] = True
+    code = (np.cumsum(used) - 1).astype(np.int32)
+    uid = np.concatenate([code[pc], code[npairs + m[s].astype(np.int64)]])
+    return (
+        uid,
+        np.concatenate([p[a], p[s]]),
+        np.concatenate([g, gap[s]]),
+        np.concatenate([gap[a], gap[s]]),
+        np.concatenate([gap[b], np.full(s.size, np.nan, np.float32)]),
+        code[owner],
+        np.flatnonzero(used) < npairs,
+    )
+
+
 def gather(a: argparse.Namespace) -> None:
-    """kap map's gather: an EM over the sample's every clean map line, each mate to one protein.
-    PREFIX.proteins.tsv (protein, mates: pi, the EM's share of mates; calls: mates called to it),
-    PREFIX.calls.parquet (read, mate, protein, share: its posterior, gap: its bits under the mate's
-    best line) and PREFIX.summary.json. The protein the mate's posterior is highest on, then its
-    best bits, then the lower id. On the Zymo mocks' genome-expected bench (zymo_expect.py, 4
-    runs, 2026-12-09) scale 0.25 and 400 iterations were 73-96% right, against 64-96% for the
-    lookup's counts within 4 bits; 1000 iterations gained under 0.1 point more."""
+    """kap map's gather: an EM over the sample's every clean map line, a pair's two mates as one
+    unit over the proteins both have lines on (pair_units()), P(protein | unit) ~ pi * 2^(scale *
+    g), each unit to one protein and both its mates with it. PREFIX.proteins.tsv (protein, mates:
+    the EM's expected mates on it; calls: mates called to it), PREFIX.calls.parquet (read, mate,
+    protein, share: its unit's posterior, gap: the mate's bits under its best line) and
+    PREFIX.summary.json. The protein the unit's posterior is highest on, then its best g, then the
+    lower id. On the Zymo mocks' genome-expected bench (zymo_expect.py, 4 runs, 2026-12-09) the
+    mate-by-mate EM at scale 0.25 and 400 iterations was 73-96% right, against 64-96% for the
+    lookup's counts within 4 bits (1000 iterations gained under 0.1 point more); pairs as units
+    took ERR2984773 from 81.8% to 82.5% (kfp-ablations/pileup-slice, 2026-12-10)."""
     m, protein, gap, names = map_lines(a.map)
     uniq, p = np.unique(protein, return_inverse=True)
     del protein
     p = p.astype(np.int32)
     nm = names.height
-    like = np.exp2(np.float32(a.scale) * gap)
     info = {"mates": nm, "lines": int(m.size), "proteins": int(uniq.size)}
-    if nm:
-        _, pi, w, ll, it = next(map_em(m, p, like, np.zeros(uniq.size), nm, [a.iters]))
+    uid, up, g, g1, g2, mate_unit, paired = pair_units(m, p, gap, names, uniq.size)
+    del m, p, gap
+    nu = paired.size
+    info |= {"units": nu, "pair_units": int(paired.sum())}
+    if nu:
+        like = np.exp2(np.float32(a.scale) * g)
+        _, _, w, ll, it = next(map_em(uid, up, like, np.zeros(uniq.size), nu, [a.iters]))
         info |= {"iterations": it, "loglik": ll}
         del like
-        best = np.zeros(nm, np.float32)
-        np.maximum.at(best, m, w)
-        c = np.flatnonzero(w == best[m])  # each mate's top lines (several where tied)
-        calls = (
-            pl.DataFrame({"m": m[c], "protein": uniq[p[c]], "share": w[c], "gap": gap[c]})
-            .sort(["m", "gap", "protein"], descending=[False, True, False])
-            .unique("m", keep="first", maintain_order=True)
+        size = np.bincount(mate_unit, minlength=nu).astype(np.float32)
+        mates = np.bincount(up, w * size[uid], minlength=uniq.size)
+        best = np.zeros(nu, np.float32)
+        np.maximum.at(best, uid, w)
+        c = np.flatnonzero(w == best[uid])  # each unit's top lines (several where tied)
+        pick = (
+            pl.DataFrame(
+                {"u": uid[c], "protein": uniq[up[c]], "share": w[c], "g": g[c], "g1": g1[c]}
+                | {"g2": g2[c]}
+            )
+            .sort(["u", "g", "protein"], descending=[False, True, False])
+            .unique("u", keep="first", maintain_order=True)
         )
-        del m, p, gap, w
-        calls = names.join(calls, on="m", maintain_order="left")
+        pick = pick.with_columns(paired=pl.Series(paired[pick["u"].to_numpy()]))
+        del uid, up, g, g1, g2, w
+        calls = (
+            names.with_columns(u=pl.Series(mate_unit))
+            .join(pick, on="u", how="left", maintain_order="left")
+            .with_columns(
+                gap=pl.when(pl.col("paired") & (pl.col("mate") != 1))
+                .then(pl.col("g2"))
+                .otherwise(pl.col("g1"))
+            )
+        )
         n = calls.group_by("protein").len("calls")
     else:
-        pi = np.zeros(0)
+        mates = np.zeros(0)
         calls = names.with_columns(
             protein=pl.lit(None, pl.Int64),
             share=pl.lit(None, pl.Float32),
@@ -916,7 +983,7 @@ def gather(a: argparse.Namespace) -> None:
         n = pl.DataFrame(schema={"protein": pl.Int64, "calls": pl.UInt32})
     calls.select("read", "mate", "protein", "share", "gap").write_parquet(f"{a.out}.calls.parquet")
     (
-        pl.DataFrame({"protein": uniq, "mates": pi})
+        pl.DataFrame({"protein": uniq, "mates": mates})
         .join(n, on="protein", how="left")
         .with_columns(pl.col("calls").fill_null(0))
         .filter(pl.col("mates") >= 0.5 / max(nm, 1))
