@@ -7,7 +7,7 @@
 #SBATCH --mem=128G
 #SBATCH --export=ALL
 # A full-depth slice of one Zymo run's kap map output, small enough for pileup development on a laptop, and the
-# whole-sample gather (map_gather.py, em_flat and the pair-joint em_joint) for the slice's and the bench's pairs.
+# whole-sample gather (map_gather.py: em_flat, the pair-joint em_joint, the coverage-weighted em_cover) for the slice's and the bench's pairs.
 #   RESULTS=<raw-reads>/hpc/pfam-arms/results/kfpfam_top sbatch run.sh
 #   RESULTS   the arm's results: <sample>/function-summary/pfam/<sample>_pfam_{map.r1,map.r2}.tsv.gz, _lookup.*
 #   SAMPLE=ERR2984773   GENES=40 (genes a genome, drawn at random, seed 1)
@@ -17,16 +17,19 @@
 # (ENA's: fastp trims no 5' bases, so DIAMOND's read positions hold). Read, in results/<sample>/ (tar it home):
 #   genes.tsv           the genes drawn and their proteins (G.tsv's columns)
 #   slice.r{1,2}.tsv.gz, slice_{1,2}.fq.gz    the slice's map lines and reads
-#   full.gather_em_{flat,joint}_s0.25.parquet the gather's calls (pair, mate, protein) for the slice and bench pairs
-#   full.expect.tsv     the bench (zymo_expect.py score) with those two gathers, over every map line of the sample
+#   full.gather_em_{flat,joint,cover}_s0.25.parquet  the gather's calls (pair, mate, protein), slice and bench pairs
+#   full.expect.tsv     the bench (zymo_expect.py score) with those gathers, over every map line of the sample
+#   full.gather.json    sizes, iterations; em_cover's proteins with 10+ called mates and those it down-weights
+# ZYMO=../lookup-zymo/results: its <sample>/map_ref.faa, the map's reference (em_cover's protein lengths)
 source ../common.sh
 : "${RESULTS:?the arm results directory}"
 s=${SAMPLE:-ERR2984773} n=${GENES:-40}
-E=$(realpath ../lookup-expect/results)
+E=$(realpath ../lookup-expect/results) Z=$(realpath "${ZYMO:-../lookup-zymo/results}")
 PY=$REPO/.venv/bin/python X=$WF/pfam-anchor/lookup/zymo_expect.py G=$WF/pfam-anchor/lookup/map_gather.py
 p=$RESULTS/$s/function-summary/pfam/${s}_pfam
 o=results/$s && mkdir -p "$o"
 [[ -s $E/$s/G.tsv && -s $E/$s.lines.parquet ]] || { echo "$s: run ../lookup-expect first" >&2; exit 1; }
+[[ -s $Z/$s/map_ref.faa ]] || { echo "$s: no $Z/$s/map_ref.faa (lookup-zymo run.sh)" >&2; exit 1; }
 fetch_reads "$s"
 
 [[ -s $o/proteins.txt ]] || $PY - "$E/$s/G.tsv" "$n" "$o" <<'EOF'
@@ -75,8 +78,9 @@ pl.concat([ids, bench]).unique().write_parquet(sys.argv[3])
 EOF
 [[ -s $o/full.gather.json ]] || $PY "$G" run --map "$p"_map.r1.tsv.gz "$p"_map.r2.tsv.gz --pairs "$o/pairs.parquet" \
     --lookup-reads "$p"_lookup.reads.parquet --classes "$p"_lookup.classes.parquet --out "$o/full" \
-    --scale 0.25 --prior-weight --iters 400 --joint
+    --scale 0.25 --prior-weight --iters 400 --joint --ref-faa "$Z/$s/map_ref.faa"
 $PY "$X" score --expected "$E/$s.expected.parquet" --lines "$E/$s.lines.parquet" \
     --lookup-reads "$p"_lookup.reads.parquet --classes "$p"_lookup.classes.parquet --name "$s" --out "$o/full" \
-    --calls em_flat="$o/full.gather_em_flat_s0.25.parquet" em_joint="$o/full.gather_em_joint_s0.25.parquet"
+    --calls em_flat="$o/full.gather_em_flat_s0.25.parquet" em_joint="$o/full.gather_em_joint_s0.25.parquet" \
+    em_cover="$o/full.gather_em_cover_s0.25.parquet"
 echo finished

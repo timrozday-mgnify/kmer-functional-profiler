@@ -770,13 +770,17 @@ def map_chunks(path: Path) -> Iterator[bytes]:
         raise RuntimeError(f"gzip -dc {path}: exit {z.returncode}")
 
 
-def map_lines(paths: list[Path]):
+def map_lines(paths: list[Path], positions: bool = False):
     """Every clean line of a sample's map files (mate 1, then 2), each mate's best per protein:
     m (the mate, int32), protein (int64) and gap (bits under the mate's best, float32), and the
     mates (m, read, mate). A mate is a query of one file: DIAMOND writes a query's lines together,
     so mates are numbered by runs of the query as the file streams. About 16 bytes a line, and 50
-    at gather's peak (np.unique over the proteins)."""
-    ms, ps, gs, names = [], [], [], []
+    at gather's peak (np.unique over the proteins). With positions, also each kept line's first and
+    last protein residue (sstart, send: int32, the best line's where a mate has several)."""
+    ms, ps, gs, names, ss, se = [], [], [], [], [], []
+    cols, names_in = [0, 1, 2, 8], ["q", "protein", "bits", "btop"]
+    if positions:
+        cols, names_in = [0, 1, 2, 5, 6, 8], ["q", "protein", "bits", "sstart", "send", "btop"]
     nm = 0
     for mate, path in enumerate(paths, 1):
         for buf in map_chunks(path):
@@ -784,8 +788,8 @@ def map_lines(paths: list[Path]):
                 buf,
                 separator="\t",
                 has_header=False,
-                columns=[0, 1, 2, 8],
-                new_columns=["q", "protein", "bits", "btop"],
+                columns=cols,
+                new_columns=names_in,
                 schema_overrides={"q": pl.String, "protein": pl.Int64, "bits": pl.Float32},
                 infer_schema=False,
                 quote_char=None,
@@ -794,7 +798,17 @@ def map_lines(paths: list[Path]):
                 d.filter(~pl.col("btop").str.replace_all(r"\d+", "").str.contains(UNCLEAN))
                 .with_columns(m=(pl.col("q") != pl.col("q").shift()).fill_null(True).cum_sum())
                 .group_by("m", "q", "protein")
-                .agg(pl.col("bits").cast(pl.Float32).max())
+                .agg(
+                    pl.col("bits").cast(pl.Float32).max(),
+                    *(
+                        [
+                            pl.col(c).sort_by("bits").last().cast(pl.Int32)
+                            for c in ("sstart", "send")
+                        ]
+                        if positions
+                        else []
+                    ),
+                )
                 .with_columns(
                     m=(pl.col("m").cast(pl.Int64) - 1 + nm).cast(pl.Int32),
                     gap=pl.col("bits") - pl.col("bits").max().over("m"),
@@ -810,16 +824,21 @@ def map_lines(paths: list[Path]):
             ms.append(d["m"].to_numpy())
             ps.append(d["protein"].to_numpy())
             gs.append(d["gap"].to_numpy())
+            if positions:
+                ss.append(d["sstart"].to_numpy())
+                se.append(d["send"].to_numpy())
             nm = int(d["m"].max()) + 1
     if not ms:
         z = np.zeros(0, np.int32)
-        return (
+        out = (
             z,
             z.astype(np.int64),
             z.astype(np.float32),
             pl.DataFrame(schema={"m": pl.Int32, "read": pl.String, "mate": pl.Int8}),
         )
-    return np.concatenate(ms), np.concatenate(ps), np.concatenate(gs), pl.concat(names).sort("m")
+        return (*out, z, z) if positions else out
+    out = np.concatenate(ms), np.concatenate(ps), np.concatenate(gs), pl.concat(names).sort("m")
+    return (*out, np.concatenate(ss), np.concatenate(se)) if positions else out
 
 
 def map_em(m, p, like, prior, nm: int, marks: list[int]):

@@ -5,7 +5,7 @@ the sampled few alone (hpc/kfp-ablations/lookup-expect, scored by zymo_expect.py
                     --lookup-reads S_pfam_lookup.reads.parquet
                     --classes S_pfam_lookup.classes.parquet
                     --out PREFIX [--scale 0.25 0.5] [--prior-weight 1 3 10] [--iters 100 ...]
-                    [--joint]
+                    [--joint] [--ref-faa map_ref.faa]
         PREFIX.gather_<method>.parquet (pair, mate, protein) for the pairs in --pairs (the bench's
         sampled pairs), one file a method, for each scale S and prior weight W:
           em_flat_sS        P(protein | mate) ~ pi * 2^(S * bits), pi started flat, re-estimated
@@ -17,6 +17,8 @@ the sampled few alone (hpc/kfp-ablations/lookup-expect, scored by zymo_expect.py
                             its mates have lines on (joint()); on the 20k sampled pairs alone
                             69.8% right against em_flat's 69.5%, split same-gene pairs 1.1%
                             against 4.2% (2026-12-09)
+          em_cover_sS       (--ref-faa, the map's reference, for lengths) em_flat again with each
+                            protein's likelihood times its coverage ratio (cover())
           map4_sS           within WIDE (4) bits of the mate's best, the protein em_flat gives
                             most mates: the abundance tie-break with the map's counts, not the
                             lookup's
@@ -57,10 +59,11 @@ def pair_of(q: pl.Expr) -> pl.Expr:
     return q.str.replace(r"(?:/[12]|_[12])$", "")
 
 
-def lines(paths: list[Path], pairs: pl.Series):
-    """bundle.map_lines' m, protein and gap over every clean line, and the lines of the pairs in
-    pairs: (i, pair, mate, protein, gap), i the line's index."""
-    m, protein, gap, names = map_lines(paths)
+def lines(paths: list[Path], pairs: pl.Series, positions: bool = False):
+    """bundle.map_lines' m, protein and gap over every clean line, the lines of the pairs in
+    pairs: (i, pair, mate, protein, gap), i the line's index, the mates (names) and, with
+    positions, each line's (sstart, send) (else None)."""
+    m, protein, gap, names, *pos = map_lines(paths, positions)
     wm = names.filter(pair_of(pl.col("read")).is_in(pairs.implode()))
     i = np.flatnonzero(np.isin(m, wm["m"].to_numpy()))
     want = (
@@ -68,7 +71,97 @@ def lines(paths: list[Path], pairs: pl.Series):
         .join(wm.select("m", "mate", pair=pair_of(pl.col("read"))), on="m")
         .select("i", "pair", "mate", "protein", "gap")
     )
-    return m, protein, gap, want, names
+    return m, protein, gap, want, names, (tuple(pos) if pos else None)
+
+
+BIN = 10  # residues: em_cover's coverage bins
+MIN_COVER_MATES = 10  # called mates a protein needs before its coverage counts
+
+
+def lengths(faa: Path, ids: np.ndarray) -> np.ndarray:
+    """The residues of each protein in ids (0 for one not in faa)."""
+    want, out, name, n = set(ids.tolist()), {}, None, 0
+    with open(faa) as f:
+        for line in f:
+            if line.startswith(">"):
+                if name in want:
+                    out[name] = n
+                name, n = int(line[1:].split()[0]), 0
+            else:
+                n += len(line.strip())
+    if name in want:
+        out[name] = n
+    return np.array([out.get(i, 0) for i in ids.tolist()], np.int64)
+
+
+def coverage(p, lo, hi, plen, nprot):
+    """Per protein: (called mates, observed/expected share of its BIN bins touched) from the
+    called lines p (protein index), lo..hi (residues), plen. Expected: uniform starts, a bin
+    missed by each mate with probability 1 - (span + BIN - 1) / L; ratio capped at 1."""
+    n = np.bincount(p, minlength=nprot)
+    span = float(np.mean(hi - lo + 1)) if p.size else 0.0
+    nb = (plen + BIN - 1) // BIN
+    kmax = int(nb.max()) + 1
+    b0, b1 = (lo - 1) // BIN, (hi - 1) // BIN
+    keys = [
+        p[sel].astype(np.int64) * kmax + b0[sel] + k
+        for k in range(int((b1 - b0).max()) + 1 if p.size else 0)
+        if (sel := b0 + k <= b1).any()
+    ]
+    touched = (
+        np.bincount(np.unique(np.concatenate(keys)) // kmax, minlength=nprot) if keys else n * 0
+    )
+    hit = np.minimum((span + BIN - 1) / np.maximum(plen, 1), 1.0)
+    expected = nb * (1 - (1 - hit) ** n)
+    # ponytail: under MIN_COVER_MATES the ratio is noise (the 0.2x bench lost 3 points ungated)
+    ratio = np.minimum(touched / np.maximum(expected, 1e-9), 1.0)
+    ratio = np.where(n >= MIN_COVER_MATES, ratio, 1.0)
+    return n, ratio
+
+
+def cover(m, protein, gap, pos, plen_of, want, scales, iters):
+    """em_cover_sS's calls for the mates in want, and run figures: em_flat, then each protein's
+    likelihood times its coverage ratio (coverage(): the share of its bins its called mates
+    touch, over what that many mates placed uniformly would), and the EM run again. A protein
+    whose mates pile on part of it (a fusion, a longer multi-domain relative) loses to one they
+    cover evenly; a fragment, covered evenly, is not touched."""
+    uniq, p = np.unique(protein, return_inverse=True)
+    p = p.astype(np.int32)
+    lo, hi = pos
+    plen = plen_of(uniq)
+    np.maximum.at(plen, p, hi.astype(np.int64))  # a line past the faa's length, or none read
+    nm = int(m[-1]) + 1
+    idx = want["i"].to_numpy()
+    out, info = {}, {}
+    for sc in scales:
+        like = np.exp2(np.float32(sc) * gap)
+        *_, w, _, _ = next(map_em(m, p, like, np.zeros(uniq.size), nm, [max(iters)]))
+        best = np.zeros(nm, np.float32)
+        np.maximum.at(best, m, w)
+        c = np.flatnonzero(w == best[m])
+        c = c[np.unique(m[c], return_index=True)[1]]  # one called line a mate
+        n, ratio = coverage(p[c], lo[c].astype(np.int64), hi[c].astype(np.int64), plen, uniq.size)
+        like *= ratio.astype(np.float32)[p]
+        big = n >= 10
+        info[f"em_cover_s{sc:g}"] = {
+            "proteins_10_mates": int(big.sum()),
+            "ratio_below_0.5": int((big & (ratio < 0.5)).sum()),
+        }
+        for k, _, w, ll, it in map_em(m, p, like, np.zeros(uniq.size), nm, iters):
+            sfx = f"_it{k}" if len(iters) > 1 else ""
+            info[f"em_cover_s{sc:g}{sfx}"] = info[f"em_cover_s{sc:g}"] | {
+                "iterations": it,
+                "loglik": ll,
+            }
+            out[f"em_cover_s{sc:g}{sfx}"] = (
+                want.with_columns(w=pl.Series(w[idx]))
+                .sort(["w", "gap", "protein"], descending=[True, True, False])
+                .group_by("pair", "mate")
+                .first()
+                .select("pair", "mate", "protein")
+            )
+        del like
+    return out, info
 
 
 def joint(m, protein, gap, names, pairs, scales, iters):
@@ -180,8 +273,14 @@ def run(a: argparse.Namespace) -> None:
     pairs = pl.read_parquet(a.pairs, columns=["pair"])["pair"].unique()
     classes = pl.read_parquet(a.classes) if a.classes else None
     n0 = abundance(a.lookup_reads, classes)
-    m, protein, gap, want, names = lines(a.map, pairs)
+    m, protein, gap, want, names, pos = lines(a.map, pairs, a.ref_faa is not None)
     out, info = gather(m, protein, gap, want, n0, a.scale, a.prior_weight, a.iters)
+    if pos is not None:
+        co, ci = cover(
+            m, protein, gap, pos, lambda ids: lengths(a.ref_faa, ids), want, a.scale, a.iters
+        )
+        out |= co
+        info |= ci
     if a.joint:
         jo, ji = joint(m, protein, gap, names, pairs, a.scale, a.iters)
         out |= jo
@@ -219,7 +318,7 @@ def check() -> None:
             subprocess.run(["gzip", str(f)], check=True)
             paths.append(Path(f"{f}.gz"))
         assert [c.count(b"\n") for c in map_chunks(paths[0])] == [3, 2, 2]
-        m, protein, gap, want, names = lines(paths, pl.Series(["r1", "r2", "r3"]))
+        m, protein, gap, want, names, _ = lines(paths, pl.Series(["r1", "r2", "r3"]))
     assert m.size == 8 and sorted(set(m)) == [0, 1, 2, 3], m  # a best per protein, r3/2 dropped
     assert want.height == 8, want
     n0 = pl.DataFrame({"protein": [2], "n": [100]}, schema_overrides={"protein": pl.Int64})
@@ -247,6 +346,32 @@ def check() -> None:
     jc = dict(jo["em_joint_s1"].select(pl.concat_str("pair", "mate"), "protein").rows())
     assert set(jc) == {"r11", "r12", "r21", "r31"} and jc["r11"] == jc["r12"], jc
     assert jc["r21"] == 1 and ji["em_joint_s1"]["units"] == 3, (jc, ji)
+    # cover: 20 mates tie on protein 1 (400 residues, a fusion) and 2 (100), all within residues
+    # 1-100: em_flat takes the lower id, em_cover the protein they cover evenly
+    k = np.arange(20)
+    m2 = np.repeat(k, 2).astype(np.int32)
+    prot2 = np.tile([1, 2], 20).astype(np.int64)
+    lo2 = np.repeat(1 + (k * 7) % 70, 2).astype(np.int32)
+    w2 = pl.DataFrame(
+        {"i": np.arange(40), "pair": [f"q{j}" for j in m2], "mate": 1, "protein": prot2}
+    )
+    w2 = w2.with_columns(gap=pl.lit(0.0))
+    co, ci = cover(
+        m2,
+        prot2,
+        np.zeros(40, np.float32),
+        (lo2, lo2 + 29),
+        lambda ids: np.array([400, 100]),
+        w2,
+        [1.0],
+        [200],
+    )
+    assert set(co["em_cover_s1"]["protein"]) == {2}, co
+    assert ci["em_cover_s1"]["ratio_below_0.5"] == 1, ci
+    n, ratio = coverage(
+        np.array([0, 0]), np.array([1, 51]), np.array([50, 100]), np.array([100]), 1
+    )
+    assert n[0] == 2 and ratio[0] == 1.0, ratio
     print("ok")
 
 
@@ -264,6 +389,7 @@ def main() -> None:
     r.add_argument("--iters", type=int, nargs="+", default=[100])
     r.add_argument("--prior-weight", type=float, nargs="*", default=[1.0, 3.0, 10.0])
     r.add_argument("--joint", action="store_true", help="also em_joint_sS (pairs as units)")
+    r.add_argument("--ref-faa", type=Path, help="the map's reference: also em_cover_sS")
     r.add_argument("--out", required=True)
     sub.add_parser("check")
     a = ap.parse_args()
