@@ -41,6 +41,8 @@ misestimated error model); the reads keep theirs.
         char from a read's disagreement with the rest of its molecule, e_mol from molecules
         whose reads agree on a base no other molecule shows. EMODEL=path uses a model saved
         from another read set of the library (err<depth>.json) instead.
+  post  msa: every alt base any molecule shows gets P(real) (site_likelihood, posteriors) in
+        DIR/out<DEPTH>.snv.tsv, next to the pass/fail tests
   sig   e_mol per change and fragment position (within ENDW of a fragment end or not), in the
         frame of the strand mate 1 read (the damaged strand), instead of one rate for all
 
@@ -627,6 +629,67 @@ def estimate(d, depth, comps):
     return model
 
 
+# alt frequencies a real variant may have (their weights are fitted: posteriors())
+FGRID = [0.005 * 1.25**i for i in range(24)]  # 0.005 .. 0.83
+SITES = []  # (target, col, from, to, molecules showing it, molecules, llr, test pass, MIN_ALT pass)
+
+
+def site_likelihood(mols, c, frm, to):
+    """(log P(molecules at c | error only), [log P(... | `to` real at frequency f) per f in
+    FGRID]). Under error only a molecule shows `to` with its own pchange p (its Q, fragment
+    position and change); under real, with f + (1-f) p."""
+    ps = [(pchange(*o[c][1:], frm, to), o[c][0] == to) for o in mols if c in o]
+    l0 = sum(math.log(p if show else 1 - p) for p, show in ps)
+    l1 = [
+        sum(math.log(f + (1 - f) * p if show else (1 - f) * (1 - p)) for p, show in ps)
+        for f in FGRID
+    ]
+    return l0, l1
+
+
+def posteriors(likelihoods, groups, chances):
+    """P(real) per site, by EM over all of the library's sites, as the error model is:
+    - the frequency spectrum of real variants (weights on FGRID, from flat), so a frequency
+      the library's clear variants have makes a weak site likelier;
+    - the prior (real alt bases per opportunity: covered columns x 3), for the library and,
+      shrunk to it with the weight of SHRINK variants, per target (group), so a target that
+      holds real variants (a strain mix) makes its weak sites likelier and a clonal one does
+      not.
+    Returns (P with the library prior, P with the per-target prior, library prior, spectrum)."""
+
+    def post(llr, prior):
+        return 1 / (1 + math.exp(-min(700, max(-700, llr))) * (1 - prior) / prior)
+
+    w = [1 / len(FGRID)] * len(FGRID)
+    lib = 1e-3
+    tp = dict.fromkeys(chances, lib)
+    for _ in range(200):
+        lw = [math.log(x) for x in w]
+        llr, resp = [], []
+        for l0, l1 in likelihoods:
+            v = [a + b for a, b in zip(l1, lw, strict=True)]
+            top = max(v)
+            z = sum(math.exp(x - top) for x in v)
+            llr.append(top + math.log(z) - l0)
+            resp.append([math.exp(x - top) / z for x in v])
+        pl = [post(x, lib) for x in llr]
+        pt = [post(x, tp[g]) for x, g in zip(llr, groups, strict=True)]
+        lib = min(0.5, max(1e-7, sum(pl) / max(1, sum(chances.values()))))
+        tot = Counter()
+        for v, g in zip(pt, groups, strict=True):
+            tot[g] += v
+        tp = {g: (tot[g] + SHRINK) / (chances[g] + SHRINK / lib) for g in chances}
+        w = [
+            (sum(q * r[i] for q, r in zip(pt, resp, strict=True)) + 0.1)
+            / (sum(pt) + 0.1 * len(FGRID))
+            for i in range(len(FGRID))
+        ]
+    return pl, pt, lib, w
+
+
+SHRINK = 2
+
+
 def load_model(m):
     global EMOL
     QRATE.update(m["qrate"])
@@ -669,6 +732,29 @@ def msa(d, depth, comps):
             for rd in reads:
                 for c, b in rd.items():
                     pile[c][b] += 1
+            if "post" in EH:
+                for c, cnt in pile.items():
+                    if s[c] not in "ACGT":
+                        continue
+                    SITES.append((t, c, None, None, 0, sum(cnt.values()), 0.0, 0, 0))  # coverage
+                    tot = sum(cnt.values())
+                    for b, x in cnt.items():
+                        if b == s[c] or b not in "ACGT":
+                            continue
+                        null = sum(pchange(*o[c][1:], s[c], b) for o in obs if c in o)
+                        SITES.append(
+                            (
+                                t,
+                                c,
+                                s[c],
+                                b,
+                                x,
+                                tot,
+                                site_likelihood(obs, c, s[c], b),
+                                int(x >= MIN_AF * tot and poisson_sf(x, null) < ALPHA),
+                                int(x >= MIN_AF * tot and x >= MIN_ALT),
+                            )
+                        )
             cols = []
             for c, cnt in pile.items():
                 tot = sum(cnt.values())
@@ -730,6 +816,23 @@ def main():
             for h, (pi, seq) in enumerate(haps):
                 f.write(f"{t}\t{','.join(targets)}\t{h}\t{pi:.4f}\t{seq}\n")
     t2 = time.time()
+    if "post" in EH:
+        alts = [x for x in SITES if x[2]]
+        chances = Counter()
+        for x in SITES:
+            if not x[2]:
+                chances[x[0]] += 3
+        pl, pt, prior, w = posteriors([x[6] for x in alts], [x[0] for x in alts], chances)
+        with open(d / f"out{depth}.snv.tsv", "w") as f:
+            spec = " ".join(f"{fr:.3g}:{x:.2f}" for fr, x in zip(FGRID, w, strict=True) if x > 0.02)
+            f.write(f"# library prior {prior:.3e}; spectrum {spec}\n")
+            f.write("target\tcol\tref\talt\talt_mol\tmol\tllr\tp_real\tp_real_t\ttest\tmin_alt\n")
+            for (t, c, r, a, x, n, (l0, l1), ts, ma), p1, p2 in zip(alts, pl, pt, strict=True):
+                top = max(l1)  # flat spectrum, for reading
+                llr = top + math.log(sum(math.exp(v - top) for v in l1) / len(l1)) - l0
+                f.write(
+                    f"{t}\t{c}\t{r}\t{a}\t{x}\t{n}\t{llr:.3f}\t{p1:.4g}\t{p2:.4g}\t{ts}\t{ma}\n"
+                )
     print(
         f"depth {depth}: {len(comps)} components; asm {t1 - t0:.1f} s, msa {t2 - t1:.1f} s "
         f"(+ call), components {[len(t) for t, _ in comps]}"

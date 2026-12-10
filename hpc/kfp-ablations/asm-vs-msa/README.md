@@ -349,18 +349,75 @@ again). Asm rows use `mol,bq`; pileup rows use `mol,test,emix`.
   branch test pays off at 12–20×, where `mol` alone leaves more extras (20×: 11 against 9;
   12×: 16 against 7–9).
 
+**Per-SNV P(real) (`post`, `snv_score.py`).** The pileup route now gives every alt base that
+any molecule shows a probability of being real, instead of only pass/fail. These go to
+`out<depth>.snv.tsv`, next to the two tests' verdicts.
+- **Likelihood:** under error only, each molecule shows the alt with its own `pchange` (its Q,
+  fragment position and change). Under real, it shows it with f + (1 − f)·pchange, averaged
+  over a spectrum of alt frequencies f. Every molecule at the column counts, including those
+  not showing the alt, so evidence adds up across molecules and there is no depth threshold.
+- **Priors, all fitted over the library's sites by EM, like the error model:**
+  - the frequency spectrum of real variants;
+  - the rate of real alt bases per opportunity (covered columns × 3);
+  - optionally a per-target rate shrunk to the library's (`p_real_t`), so a strain mix makes its
+    weak sites likelier and a clonal target does not.
+- **Truth:** `snv_score.py` aligns each source to its target's consensus. An alt base is real
+  when a source carries it there. The relative cases and the consensus's N columns are left out,
+  leaving 147–148 real alt bases.
+
+At 8× the fitted spectrum puts 90% of its weight at f = 0.22–0.35, which is strain2's 30% strain.
+
+| depth | handling | P ≥ 0.5: calls / false / recall | expected false (Σ 1 − P) | test: calls / false / recall | ≥ 3 molecules |
+|---|---|---|---|---|---|
+| 8× | `mol,model,sig,post` | 88 / 0 / 0.60 | 1.2 | 84 / 0 / 0.57 | 45 / 0 / 0.31 |
+| 12× | same | 118 / 3 / 0.78 | 2.4 | 114 / 3 / 0.75 | 98 / 0 / 0.66 |
+| 20× | same | 126 / 1 / 0.84 | 1.8 | 124 / 1 / 0.83 | 115 / 0 / 0.78 |
+| 50× | same | 148 / 1 / 0.99 | 0.5 | 147 / 0 / 0.99 | 147 / 0 / 0.99 |
+| 8× | `mol,post`, `EMOL` 2e-4 set by hand (too low) | 133 / 36 / 0.66 | 18.8 | 84 / 0 / 0.57 | 45 / 0 / 0.31 |
+| 20× | same | 136 / 8 / 0.86 | 3.8 | 126 / 1 / 0.84 | 115 / 0 / 0.78 |
+| 20× | `post`, reads not molecules, `EMOL` 2e-4 | 225 / 96 / 0.87 | 4.5 | 187 / 59 / 0.86 | 122 / 1 / 0.82 |
+| 50× | same | 368 / 220 / 1.00 | 9.9 | 148 / 1 / 0.99 | 147 / 0 / 0.99 |
+
+Calibration with the estimated model, at 8× and 20×: every site with P ≥ 0.9 is real except one
+at 20×. Sites given P = 0.01–0.1 are real 6–15% of the time (mean P 0.02–0.04), and those at
+0.1–0.5 are real 27–67% of the time (mean P 0.16–0.27).
+
+**Reading.**
+- **With the library's own error model, P(real) is a usable confidence.** At P ≥ 0.5 it calls
+  as much as the test or more at every depth (8×: recall 0.60 against 0.57, with no false
+  calls), and Σ(1 − P) over the calls predicts their false calls (1.2 / 2.4 / 1.8 / 0.5
+  expected against 0 / 3 / 1 / 1). It is calibrated at the top and conservative in the middle,
+  under-stating weak real sites about threefold. The spectrum also learns only strain2's 30%
+  peak, not strain3's 10% strain. In a sample the middle bins are where a "possible variant"
+  flag belongs.
+- **A posterior is only as good as its error model, and EM amplifies a wrong one.** With `EMOL`
+  too low or reads counted as molecules, error copies look real, the fitted prior and spectrum
+  absorb them, and calls go 3–20× past their expected false count (50×, reads: 220 false where
+  9.9 were expected). The per-target prior makes it worse (`p_real_t`, 20× `mol,post`: 77
+  false). The fixed-α test degrades less (59 at 20× on reads, 0–1 elsewhere) because α
+  doesn't learn. So P(real) needs `model` and `mol`, and the test stays useful as a check:
+  calls far past their expected false count mean the model is wrong for the library.
+- **`sig` again changes nothing measurable.** With and without it the calls are within 1–3 and
+  the calibration is the same. The single-molecule observations where it would move P do get
+  P < 0.5 either way at these depths.
+- **The per-target prior adds 0–2 calls and spreads the middle bins.** Not worth its risk
+  under a misspecified model. Use the library prior unless the model has been checked.
+
 **Suggested shape for error handling.**
 1. **One error model per library.** Estimate it once from all recruited pairs, from molecule
    concordance (here) or the stop anchor and mate overlap (the plan's §5.5 and §11). Save it next
    to the sample's outputs and pass it to every step that needs a null.
 2. **Count molecules everywhere.**
 3. **Pileup, the low-depth route:** `test` and `emix` on that model.
+   Report each SNV's P(real) (`post`) with the library prior, and check Σ(1 − P) over the
+   calls against the test's calls as a guard on the model.
 4. **Assembly:** `bq` on that model at 12–20×, and the branch cut with molecules at 50× and
    above. The switch should follow depth, like k does.
 
 **Not done.**
-- The per-call posterior: reporting each SNV's P(real) from the model instead of only a
-  pass/fail test. It is where `sig` would show, especially at 1–3×.
+- P(real) for the assembly route (per branch arm, from the same likelihood), and calibrating the
+  middle bins: a spectrum with a floor at the library's low-frequency end, and the variant
+  rate per target only once the model passes the expected-false check.
 - The effect-spectrum precision estimate (nonsense calls scaled by opportunity, the plan's §3).
   It needs translated calls and opportunity counts; the strains here carry no nonsense.
 
@@ -407,4 +464,5 @@ python exclude.py <d> [CUT]                  # in DIR; CUT defaults to 90
 # DIAMOND and call as above, then EH=mol,bq,... [EMOL=..] [QSCALE=..] methods.py DIR <d>
 # prep error: ERRMODEL=qmol EMOL=1e-3 ENDS=4 DUP=0.2 OPMIX=1 make_sim.py ... 20 50 (8 12 for preplo)
 # estimated model: EH=...,model[,sig] methods.py DIR <d> writes DIR/err<d>.json; EMODEL=that.json reuses it
+# per-SNV P(real): EH=mol,model,post methods.py DIR <d>, then snv_score.py DIR [-t] <d>
 ```
