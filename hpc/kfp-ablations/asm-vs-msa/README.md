@@ -88,39 +88,75 @@ same result on each. `methods.py` now sorts the pairs, so a rerun repeats one or
 - **k:** k = 21 helps at 8× (one or two more sources recovered per scenario) and hurts
   `strain3` at 50×. k should follow depth, as multi-k assemblers do.
 
-## Out-of-reference reads: exclusion and bin assembly (`exclude.py`)
+## Out-of-reference reads (`exclude.py`)
 
-**The idea (the user's, 2026-12-10).** Pairs that anchor to a Pfam but have no lookup hit
-come from sequences missing from the reference. Keep them out of the DIAMOND mapping to the
-sample's targets, and instead assemble them, with their mates, per Pfam family.
+**The idea (the user's, 2026-12-10).** Pairs from sequences missing from the reference should
+be kept out of the DIAMOND mapping to the sample's targets and assembled instead, with their
+mates, per Pfam family.
 
-**How it was emulated.** The two `relative_out` relatives' reads stand in for those pairs:
-they were removed from the DIAMOND lines, and `call` was run again. They were then assembled
-together as one bin of two genes, as a family bin would mix sequences.
+**"Anchored without a lookup hit" selects nothing.** `../lookup-misses` on Codon (11 pfam-arms
+samples, `kfpfam_top`): the lookup gives a protein to all but 1–61 anchored pairs per sample
+(1–6 per million). It returns its nearest protein however distant. The signal is the identity
+of the pair's best clean DIAMOND line to its hit (% of hit pairs):
 
-**Result.**
-- The relatives' false mixed-frequency variants fell from 119–129 to 0, at both 20× and
-  50×.
-- The bin assembled into two paths, weighted 0.52 and 0.48. Each Salmonella CDS sits exactly
-  inside one of them.
+| sample | biome | hit pairs | none | <70 | 70–90 | 90–97 | ≥97 |
+|---|---|---|---|---|---|---|---|
+| ERR2935805 | | 12.9 M | 0.2 | 0.3 | 1.3 | 5.8 | 92.5 |
+| ERR2984773 | | 3.2 M | 0.8 | 0.2 | 2.3 | 10.5 | 86.2 |
+| ERR4334731 | freshwater | 11.9 M | 3.2 | 37.9 | 44.8 | 10.5 | 3.7 |
+| ERR5006025 | | 4.0 M | 1.5 | 0.1 | 0.6 | 5.9 | 91.9 |
+| ERR5866877 | soil | 6.6 M | 1.4 | 27.8 | 48.0 | 15.7 | 7.2 |
+| ERR6785304 | | 10.0 M | 0.3 | 0.2 | 4.4 | 20.7 | 74.2 |
+| SRR12324253 | | 27.6 M | 0.5 | 0.1 | 0.7 | 6.0 | 92.7 |
+| SRR12479991 | | 2.2 M | 0.6 | 2.4 | 4.8 | 17.9 | 74.2 |
+| SRR12829160 | | 15.1 M | 0.4 | 0.2 | 1.8 | 12.8 | 84.8 |
+| SRR23926920 | | 16.8 M | 0.5 | 0.0 | 0.6 | 4.7 | 94.2 |
+| SRR32629731 | | 2.1 M | 0.3 | 0.0 | 0.4 | 3.4 | 95.9 |
+
+Most samples have 1–5% of hit pairs under 90% or with no clean line. The freshwater and soil
+samples have 80–85%: MGnify holds no close relative for most of their genes.
+
+**A per-pair identity cut is a poor classifier.** `exclude.py` drops pairs whose best clean
+line is under a cut, and assembles them as one bin. On the simulation (out-of-reference = the
+`relative_out` relatives, 75–90% aa to the kept ref):
+
+| depth | cut | pairs out | relatives' pairs caught | other pairs out |
+|---|---|---|---|---|
+| 20× | 80 | 26 | 12 of 107 | 14 |
+| 20× | 90 | 129 | 63 of 107 | 66 |
+| 20× | 95 | 346 | 83 of 107 | 263 |
+| 50× | 80 | 82 | 30 of 269 | 52 |
+| 50× | 90 | 319 | 142 of 269 | 177 |
+| 50× | 95 | 892 | 223 of 269 | 669 |
+
+- A 50-aa line's identity scatters widely: the relatives' median is 89.8%, so any cut splits
+  them, and the rest still land on the target.
+- Genes whose best MGnify hit is itself distant lose their own reads: `strain25`, `strain26`
+  and `strain310` lose 8–30% of each strain's pairs at 90.
+
+**Deciding per assembled path works.** Each path from the per-target assembly (`out50`)
+translated and aligned to its component's refs:
+
+- the two relatives' paths: 89.2% and 80.9%;
+- every other path: 93.6–100%, except `strain26` (all four paths 88.6–90.9% over 132 aa, the
+  224-aa ref that is a distant homolog of the 502-aa gene).
+
+So the rule belongs after assembly: a path under about 90% to every ref in its component is
+out-of-reference, and the pairs threaded on it leave the target's DIAMOND pileup. When no
+path reaches about 97% (as for `strain26`), the reference as a whole is distant, which is
+the freshwater/soil case. Those components keep their reads and report the paths instead.
+
+**Earlier result, with the truth as the filter.** Removing exactly the relatives' reads took
+their false mixed-frequency variants in `call` from 119–129 to 0 at 20× and 50×. The bin
+assembly of those reads gave two paths (0.52, 0.48), each holding one relative's CDS exactly.
+That is the ceiling for a perfect rule.
 
 **Caveats.**
-- **Recruitment here is too generous.** These bin reads were recruited by DIAMOND lines along
-  the whole gene. A Pfam anchor covers only the domain, so a real bin reaches the domain plus
-  about one insert either side. Iterative recruitment (pairs that share k-mers with a
-  contig's ends) would extend it further.
-- **The rule only removes anchored reads.** A relative's reads outside the domain have no
-  anchor, so they still go to DIAMOND and still land on the target. Per-target assembly
-  separates those. Exclusion alone does not.
-- **Real bins mix more.** A real family bin holds many genes and strains. The de Bruijn graph
-  keeps unrelated sequences apart, but a bin at the 1–3× typical of these samples mostly
-  yields fragments.
-- **Lookup misses are unmeasured.** Exclusion is safe only if the lookup rarely misses
-  anchored pairs that DIAMOND places correctly. Measuring this needs the anchor output, which
-  is on Codon. The lookup's reads table (one row per anchored read with a hit) covers about
-  half of the bench pairs whether DIAMOND calls them right or wrong, because `PFAM_MAP` maps
-  every read, anchored or not. `../lookup-misses` (`lookup_misses.py`) measures it on Codon:
-  missed pairs by identity, and the share of right-placed bench mates the rule would drop.
+- **Recruitment here is too generous.** Reads were recruited by DIAMOND lines along the whole
+  gene. A Pfam anchor covers only the domain, so a real family bin reaches the domain plus
+  about one insert either side.
+- **Real bins mix more.** At the 1–3× typical of these samples a family bin mostly yields
+  fragments, and per-path identity needs paths of 80+ aa.
 
 ## Reading
 
@@ -146,8 +182,9 @@ pileup route's mixture is the CliqueSNV / PredictHaplo / step-9 kind of phasing.
 **Suggested shape:**
 1. Keep the DIAMOND pileup for low-depth targets.
 2. Run local assembly on components above about 10× or with shared reads.
-3. Route anchored pairs without a lookup hit to per-family bins, once Codon shows that the
-   lookup misses few correctly-placed pairs.
+3. Call a path out-of-reference when it is under about 90% to every ref in its component,
+   and take its pairs off the target. Per-pair identity cuts and lookup misses don't select
+   these reads (Codon run, above).
 
 ## Rerun
 
@@ -159,5 +196,5 @@ python make_sim.py V3 REF_FAA DIR 8 20 50   # V3: Zymo v3 g3.fa, genes.tsv, gene
 kfp-pileup call DIR/ref DIR/call<d> DIR/d<d>.r1.tsv DIR/d<d>.r2.tsv --reads DIR/d<d>_1.fq --reads DIR/d<d>_2.fq
 python methods.py DIR <d>                    # K=21 for k = 21
 python score.py DIR 8 20 50
-python exclude.py <d>                        # in DIR
+python exclude.py <d> [CUT]                  # in DIR; CUT defaults to 90
 ```
