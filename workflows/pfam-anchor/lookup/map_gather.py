@@ -19,6 +19,9 @@ the sampled few alone (hpc/kfp-ablations/lookup-expect, scored by zymo_expect.py
                             against 4.2% (2026-12-09)
           em_cover_sS       (--ref-faa, the map's reference, for lengths) em_flat again with each
                             protein's likelihood times its coverage ratio (cover())
+          em_uniform_sS     (--ref-faa) the same with a start-uniformity weight: 1 less the KS
+                            distance past its 95% noise level between the called mates' projected
+                            read starts and uniform placement, ends allowed for (uniformity())
           map4_sS           within WIDE (4) bits of the mate's best, the protein em_flat gives
                             most mates: the abundance tie-break with the map's counts, not the
                             lookup's
@@ -62,7 +65,7 @@ def pair_of(q: pl.Expr) -> pl.Expr:
 def lines(paths: list[Path], pairs: pl.Series, positions: bool = False):
     """bundle.map_lines' m, protein and gap over every clean line, the lines of the pairs in
     pairs: (i, pair, mate, protein, gap), i the line's index, the mates (names) and, with
-    positions, each line's (sstart, send) (else None)."""
+    positions, each line's (sstart, send, qnt) (else None)."""
     m, protein, gap, names, *pos = map_lines(paths, positions)
     wm = names.filter(pair_of(pl.col("read")).is_in(pairs.implode()))
     i = np.flatnonzero(np.isin(m, wm["m"].to_numpy()))
@@ -119,15 +122,38 @@ def coverage(p, lo, hi, plen, nprot):
     return n, ratio
 
 
+KS95 = 1.36  # the KS statistic's 95% point is about KS95 / sqrt(n)
+
+
+def uniformity(p, v, raa, mn, plen, nprot):
+    """Per protein: (called mates, weight) from the called mates' projected read starts v
+    (residues; a read overhanging the N-terminus starts below 1) against uniform placement:
+    a read of raa residues aligned over at least mn starts anywhere in 1 - raa + mn .. L - mn + 1,
+    so the ends' lower depth is expected, not penalised. Weight 1 - (D - KS95 / sqrt(n)), D the
+    Kolmogorov-Smirnov distance, capped at 1: only a departure past the 95% noise level counts."""
+    lo = 1 - raa + mn
+    u = np.clip((v - lo) / np.maximum(plen[p] - mn + 1 - lo, 1), 0, 1)
+    o = np.lexsort((u, p))
+    p, u = p[o], u[o]
+    n = np.bincount(p, minlength=nprot)
+    r = np.arange(p.size) - (np.cumsum(n) - n)[p]  # rank within the protein
+    d = np.zeros(nprot)
+    np.maximum.at(d, p, np.maximum((r + 1) / n[p] - u, u - r / n[p]))
+    weight = np.minimum(1 - (d - KS95 / np.sqrt(np.maximum(n, 1))), 1.0)
+    return n, np.where(n >= MIN_COVER_MATES, weight, 1.0)
+
+
 def cover(m, protein, gap, pos, plen_of, want, scales, iters):
     """em_cover_sS's calls for the mates in want, and run figures: em_flat, then each protein's
     likelihood times its coverage ratio (coverage(): the share of its bins its called mates
     touch, over what that many mates placed uniformly would), and the EM run again. A protein
     whose mates pile on part of it (a fusion, a longer multi-domain relative) loses to one they
-    cover evenly; a fragment, covered evenly, is not touched."""
+    cover evenly; a fragment, covered evenly, is not touched. em_uniform_sS: the same with
+    uniformity()'s weight, a test of where the called mates start, in place of the ratio."""
     uniq, p = np.unique(protein, return_inverse=True)
     p = p.astype(np.int32)
-    lo, hi = pos
+    lo, hi, qnt = pos
+    rnt = int(np.abs(qnt).max()) if qnt.size else 0  # ponytail: one read length, the longest
     plen = plen_of(uniq)
     np.maximum.at(plen, p, hi.astype(np.int64))  # a line past the faa's length, or none read
     nm = int(m[-1]) + 1
@@ -140,26 +166,32 @@ def cover(m, protein, gap, pos, plen_of, want, scales, iters):
         np.maximum.at(best, m, w)
         c = np.flatnonzero(w == best[m])
         c = c[np.unique(m[c], return_index=True)[1]]  # one called line a mate
-        n, ratio = coverage(p[c], lo[c].astype(np.int64), hi[c].astype(np.int64), plen, uniq.size)
-        like *= ratio.astype(np.float32)[p]
-        big = n >= 10
-        info[f"em_cover_s{sc:g}"] = {
-            "proteins_10_mates": int(big.sum()),
-            "ratio_below_0.5": int((big & (ratio < 0.5)).sum()),
-        }
-        for k, _, w, ll, it in map_em(m, p, like, np.zeros(uniq.size), nm, iters):
-            sfx = f"_it{k}" if len(iters) > 1 else ""
-            info[f"em_cover_s{sc:g}{sfx}"] = info[f"em_cover_s{sc:g}"] | {
-                "iterations": it,
-                "loglik": ll,
+        lc, hc, qc = lo[c].astype(np.int64), hi[c].astype(np.int64), qnt[c].astype(np.int64)
+        # the read's first base on the protein: qstart's offset back to the read's 5' end
+        v = lc - np.where(qc > 0, qc - 1, rnt + qc) / 3
+        mn = int((hc - lc).min()) + 1 if c.size else 0
+        for name, (n, ratio) in {
+            "em_cover": coverage(p[c], lc, hc, plen, uniq.size),
+            "em_uniform": uniformity(p[c], v, rnt / 3, mn, plen, uniq.size),
+        }.items():
+            lk = like * ratio.astype(np.float32)[p]
+            big = n >= MIN_COVER_MATES
+            key = f"{name}_s{sc:g}"
+            info[key] = {
+                "proteins_10_mates": int(big.sum()),
+                "ratio_below_0.5": int((big & (ratio < 0.5)).sum()),
             }
-            out[f"em_cover_s{sc:g}{sfx}"] = (
-                want.with_columns(w=pl.Series(w[idx]))
-                .sort(["w", "gap", "protein"], descending=[True, True, False])
-                .group_by("pair", "mate")
-                .first()
-                .select("pair", "mate", "protein")
-            )
+            for k, _, w, ll, it in map_em(m, p, lk, np.zeros(uniq.size), nm, iters):
+                sfx = f"_it{k}" if len(iters) > 1 else ""
+                info[key + sfx] = info[key] | {"iterations": it, "loglik": ll}
+                out[key + sfx] = (
+                    want.with_columns(w=pl.Series(w[idx]))
+                    .sort(["w", "gap", "protein"], descending=[True, True, False])
+                    .group_by("pair", "mate")
+                    .first()
+                    .select("pair", "mate", "protein")
+                )
+            del lk
         del like
     return out, info
 
@@ -360,7 +392,7 @@ def check() -> None:
         m2,
         prot2,
         np.zeros(40, np.float32),
-        (lo2, lo2 + 29),
+        (lo2, lo2 + 29, np.full(40, -90)),  # reverse frames, qstart 90: v = sstart
         lambda ids: np.array([400, 100]),
         w2,
         [1.0],
@@ -368,6 +400,12 @@ def check() -> None:
     )
     assert set(co["em_cover_s1"]["protein"]) == {2}, co
     assert ci["em_cover_s1"]["ratio_below_0.5"] == 1, ci
+    assert set(co["em_uniform_s1"]["protein"]) == {2}, co
+    # uniform starts pass; starts all in the first quarter weigh less than a half
+    n, wt = uniformity(np.zeros(40, int), np.arange(40) * 4.0 + 1, 0, 0, np.array([161]), 1)
+    assert n[0] == 40 and wt[0] == 1.0, wt
+    n, wt = uniformity(np.zeros(40, int), np.arange(1, 41.0), 0, 0, np.array([161]), 1)
+    assert wt[0] < 0.5, wt
     n, ratio = coverage(
         np.array([0, 0]), np.array([1, 51]), np.array([50, 100]), np.array([100]), 1
     )
@@ -389,7 +427,9 @@ def main() -> None:
     r.add_argument("--iters", type=int, nargs="+", default=[100])
     r.add_argument("--prior-weight", type=float, nargs="*", default=[1.0, 3.0, 10.0])
     r.add_argument("--joint", action="store_true", help="also em_joint_sS (pairs as units)")
-    r.add_argument("--ref-faa", type=Path, help="the map's reference: also em_cover_sS")
+    r.add_argument(
+        "--ref-faa", type=Path, help="the map's reference: also em_cover_sS and em_uniform_sS"
+    )
     r.add_argument("--out", required=True)
     sub.add_parser("check")
     a = ap.parse_args()

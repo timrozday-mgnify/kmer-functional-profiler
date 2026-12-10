@@ -776,11 +776,13 @@ def map_lines(paths: list[Path], positions: bool = False):
     mates (m, read, mate). A mate is a query of one file: DIAMOND writes a query's lines together,
     so mates are numbered by runs of the query as the file streams. About 16 bytes a line, and 50
     at gather's peak (np.unique over the proteins). With positions, also each kept line's first and
-    last protein residue (sstart, send: int32, the best line's where a mate has several)."""
-    ms, ps, gs, names, ss, se = [], [], [], [], [], []
+    last protein residue (sstart, send: int32, the best line's where a mate has several) and its
+    read start signed by strand (qnt: qstart, negative on a reverse frame; int32)."""
+    ms, ps, gs, names, ss, se, qs = [], [], [], [], [], [], []
     cols, names_in = [0, 1, 2, 8], ["q", "protein", "bits", "btop"]
     if positions:
-        cols, names_in = [0, 1, 2, 5, 6, 8], ["q", "protein", "bits", "sstart", "send", "btop"]
+        cols = [0, 1, 2, 3, 5, 6, 7, 8]
+        names_in = ["q", "protein", "bits", "qstart", "sstart", "send", "qframe", "btop"]
     nm = 0
     for mate, path in enumerate(paths, 1):
         for buf in map_chunks(path):
@@ -797,13 +799,18 @@ def map_lines(paths: list[Path], positions: bool = False):
             d = (
                 d.filter(~pl.col("btop").str.replace_all(r"\d+", "").str.contains(UNCLEAN))
                 .with_columns(m=(pl.col("q") != pl.col("q").shift()).fill_null(True).cum_sum())
+                .with_columns(
+                    qnt=pl.col("qstart").cast(pl.Int32) * pl.col("qframe").cast(pl.Int32).sign()
+                    if positions
+                    else pl.lit(0)
+                )
                 .group_by("m", "q", "protein")
                 .agg(
                     pl.col("bits").cast(pl.Float32).max(),
                     *(
                         [
                             pl.col(c).sort_by("bits").last().cast(pl.Int32)
-                            for c in ("sstart", "send")
+                            for c in ("sstart", "send", "qnt")
                         ]
                         if positions
                         else []
@@ -827,6 +834,7 @@ def map_lines(paths: list[Path], positions: bool = False):
             if positions:
                 ss.append(d["sstart"].to_numpy())
                 se.append(d["send"].to_numpy())
+                qs.append(d["qnt"].to_numpy())
             nm = int(d["m"].max()) + 1
     if not ms:
         z = np.zeros(0, np.int32)
@@ -836,9 +844,11 @@ def map_lines(paths: list[Path], positions: bool = False):
             z.astype(np.float32),
             pl.DataFrame(schema={"m": pl.Int32, "read": pl.String, "mate": pl.Int8}),
         )
-        return (*out, z, z) if positions else out
+        return (*out, z, z, z) if positions else out
     out = np.concatenate(ms), np.concatenate(ps), np.concatenate(gs), pl.concat(names).sort("m")
-    return (*out, np.concatenate(ss), np.concatenate(se)) if positions else out
+    if not positions:
+        return out
+    return *out, np.concatenate(ss), np.concatenate(se), np.concatenate(qs)
 
 
 def map_em(m, p, like, prior, nm: int, marks: list[int]):
