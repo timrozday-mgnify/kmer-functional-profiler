@@ -43,6 +43,8 @@ misestimated error model); the reads keep theirs.
         from another read set of the library (err<depth>.json) instead.
   post  msa: every alt base any molecule shows gets P(real) (site_likelihood, posteriors) in
         DIR/out<DEPTH>.snv.tsv, next to the pass/fail tests
+  div   both: molecules more than DIVMAX (0.03) from the consensus (msa) or the column majority
+        (estimate) are dropped, as reads of another gene rather than errors
   sig   e_mol per change and fragment position (within ENDW of a fragment end or not), in the
         frame of the strand mate 1 read (the damaged strand), instead of one rate for all
 
@@ -57,6 +59,7 @@ import json
 import math
 import os
 import random
+import statistics
 import subprocess
 import sys
 import time
@@ -73,6 +76,17 @@ QRATE = {"-": 6.7e-2, ":": 3.1e-3, "B": 5.6e-4, "G": 1.2e-4, "I": 2e-3}
 QRATE = {c: r * float(os.environ.get("QSCALE", 1)) for c, r in QRATE.items()}
 EMOL, ALPHA, ALPHA_B, QBAD = float(os.environ.get("EMOL", 2e-4)), 1e-4, 1e-5, 1e-2
 ENDW = 10
+DIVMAX = float(os.environ.get("DIVMAX", 0.03))  # EH div: molecules further from the consensus go
+
+
+def divergence(ob, ref):
+    """A molecule's share of columns ({col: (base, ...)}) that differ from ref ({col: base}).
+    An error-bearing molecule differs at one or two; a read from another gene (a paralog, a
+    relative) at several percent."""
+    cols = [c for c in ob if ref.get(c, "N") in "ACGT"]
+    return sum(ob[c][0] != ref[c] for c in cols) / len(cols) if cols else 0.0
+
+
 EMOLT = {}  # e_mol per (near a fragment end, from, to) in mate 1's frame; else EMOL / 3
 
 
@@ -82,7 +96,8 @@ def pchange(qprod, fd, top, frm, to):
     in the frame of the strand mate 1 read."""
     if not top:
         frm, to = frm.translate(COMP), to.translate(COMP)
-    return qprod / 3 + EMOLT.get((fd < ENDW, frm, to), EMOL / 3)
+    # a Q char measured near 1 (Q2 '#') must still leave P(right base) > 0
+    return min(qprod, 0.75) / 3 + EMOLT.get((fd < ENDW, frm, to), EMOL / 3)
 
 
 def rc(s):
@@ -570,6 +585,7 @@ def estimate(d, depth, comps):
     cons = consensus(d, depth)
     rd, rn, me, mn = Counter(), Counter(), Counter(), Counter()
     td, tn = Counter(), Counter()  # every read base against the majority: the check
+    tdc, tnc = Counter(), Counter()  # the same, molecules within DIVMAX of the majority only
     for targets, pairs in comps:
         cs = {t: cons[t] for t in targets if t in cons}
         if not cs:
@@ -585,14 +601,20 @@ def estimate(d, depth, comps):
                 for c, os_ in cols.items():
                     if len({o[0] for o in os_}) == 1:
                         pile[c][os_[0][0]] += 1
+            major = {c: cnt.most_common(1)[0][0] for c, cnt in pile.items()}
             for cols in mols.values():
+                close = divergence({c: os_[0] for c, os_ in cols.items()}, major) <= DIVMAX
+                if "div" in EH and not close:
+                    continue
                 for c, os_ in cols.items():
                     if sum(pile[c].values()) < 4:
                         continue
-                    ref = pile[c].most_common(1)[0][0]
+                    ref = major[c]
                     for b, qc, _, _ in os_:
                         tn[qc] += 1
                         td[qc] += b != ref
+                        tnc[qc] += close
+                        tdc[qc] += close and b != ref
                     if len(os_) < 2:
                         continue
                     for i, (b, qc, _, _) in enumerate(os_):
@@ -640,6 +662,7 @@ def estimate(d, depth, comps):
         # one-strain sample this is the error rate measured against the truth, which the model,
         # e_read + e_mol, should match without having seen it
         "against_majority": {c: [td[c], tn[c]] for c in sorted(tn)},
+        "against_majority_close": {c: [tdc[c], tnc[c]] for c in sorted(tn)},
     }
     (d / f"err{depth}.json").write_text(json.dumps(model, indent=1))
     return model
@@ -647,7 +670,8 @@ def estimate(d, depth, comps):
 
 # alt frequencies a real variant may have (their weights are fitted: posteriors())
 FGRID = [0.005 * 1.25**i for i in range(24)]  # 0.005 .. 0.83
-SITES = []  # (target, col, from, to, molecules showing it, molecules, llr, test pass, MIN_ALT pass)
+SITES = []  # (target, col, from, to, molecules showing it, molecules, likelihoods, test pass,
+# MIN_ALT pass, median divergence of the molecules showing it)
 
 
 def site_likelihood(mols, c, frm, to):
@@ -743,6 +767,11 @@ def msa(d, depth, comps):
                     bad.add(c)
         for t, s in cs.items():
             obs = list(per[t].values())
+            ref = dict(enumerate(s))
+            divs = [divergence(ob, ref) for ob in obs]
+            if "div" in EH:
+                obs = [ob for ob, x in zip(obs, divs, strict=True) if x <= DIVMAX]
+                divs = [x for x in divs if x <= DIVMAX]
             reads = [{c: o[0] for c, o in ob.items()} for ob in obs]
             pile = defaultdict(Counter)
             for rd in reads:
@@ -752,7 +781,9 @@ def msa(d, depth, comps):
                 for c, cnt in pile.items():
                     if s[c] not in "ACGT":
                         continue
-                    SITES.append((t, c, None, None, 0, sum(cnt.values()), 0.0, 0, 0))  # coverage
+                    SITES.append(
+                        (t, c, None, None, 0, sum(cnt.values()), 0.0, 0, 0, 0.0)
+                    )  # coverage
                     tot = sum(cnt.values())
                     for b, x in cnt.items():
                         if b == s[c] or b not in "ACGT":
@@ -769,6 +800,11 @@ def msa(d, depth, comps):
                                 site_likelihood(obs, c, s[c], b),
                                 int(x >= MIN_AF * tot and poisson_sf(x, null) < ALPHA),
                                 int(x >= MIN_AF * tot and x >= MIN_ALT),
+                                statistics.median(
+                                    d
+                                    for ob, d in zip(obs, divs, strict=True)
+                                    if ob.get(c, "N")[0] == b
+                                ),
                             )
                         )
             cols = []
@@ -797,7 +833,7 @@ def msa(d, depth, comps):
                 _, e, fd, top = kobs[i][c]
                 if h != b:
                     return pchange(e, fd, top, h, b)
-                return 1 - sum(pchange(e, fd, top, h, x) for x in "ACGT" if x != h)
+                return max(1e-12, 1 - sum(pchange(e, fd, top, h, x) for x in "ACGT" if x != h))
 
             haps = mixture(
                 [{c: reads[i][c] for c in cols if c in reads[i]} for i in keep],
@@ -846,12 +882,14 @@ def main():
         with open(d / f"out{depth}.snv.tsv", "w") as f:
             spec = " ".join(f"{fr:.3g}:{x:.2f}" for fr, x in zip(FGRID, w, strict=True) if x > 0.02)
             f.write(f"# library prior {prior:.3e}; spectrum {spec}\n")
-            f.write("target\tcol\tref\talt\talt_mol\tmol\tllr\tp_real\tp_real_t\ttest\tmin_alt\n")
-            for (t, c, r, a, x, n, (l0, l1), ts, ma), p1, p2 in zip(alts, pl, pt, strict=True):
+            f.write(
+                "target\tcol\tref\talt\talt_mol\tmol\tllr\tp_real\tp_real_t\ttest\tmin_alt\talt_div\n"
+            )
+            for (t, c, r, a, x, n, (l0, l1), ts, ma, dv), p1, p2 in zip(alts, pl, pt, strict=True):
                 top = max(l1)  # flat spectrum, for reading
                 llr = top + math.log(sum(math.exp(v - top) for v in l1) / len(l1)) - l0
                 f.write(
-                    f"{t}\t{c}\t{r}\t{a}\t{x}\t{n}\t{llr:.3f}\t{p1:.4g}\t{p2:.4g}\t{ts}\t{ma}\n"
+                    f"{t}\t{c}\t{r}\t{a}\t{x}\t{n}\t{llr:.3f}\t{p1:.4g}\t{p2:.4g}\t{ts}\t{ma}\t{dv:.4f}\n"
                 )
     print(
         f"depth {depth}: {len(comps)} components; asm {t1 - t0:.1f} s, msa {t2 - t1:.1f} s "

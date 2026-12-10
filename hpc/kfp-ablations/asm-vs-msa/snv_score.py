@@ -85,7 +85,7 @@ def main():
         lines = open(d / f"out{depth}.snv.tsv").read().splitlines()
         rows = []
         for line in lines[2:]:
-            t, c, _, a, x, n, _, p, pt, ts, ma = line.split("\t")
+            t, c, _, a, x, n, _, p, pt, ts, ma, *_ = line.split("\t")
             if t in targets:
                 p = pt if PCOL == "t" else p
                 rows.append(((t, int(c), a) in real, float(p), int(ts), int(ma), int(x)))

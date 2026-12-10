@@ -17,16 +17,22 @@
 #   3. extra haplotypes per route and arm (asm_extra, msa_extra), the error copies of a one-strain gene
 #   RUN=ERR2984773 sbatch run.sh
 #   for r in ERR2984773 SRR12324253 SRR12829160 ERR2935805 SRR23926920 SRR32629731; do RUN=$r sbatch -J kfp-error-model-$r run.sh; done
-#   PER=40  SEED=1  ARMS='none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,sig,post'
+#   PER=40  SEED=1  DIVMAX=0.03
+#   ARMS='none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,post,div mol,bq,test,emix,model,sig,post'
+#   An arm whose results/<RUN>/<arm>/out0.msa.tsv exists is only re-tallied; remove that directory to rerun it.
 #   BUNDLE=std|d6331   only for a run not among the six
 # Needs ../lookup-map/results/<RUN>/reads_{1,2}.fastq.gz (lookup-map run.sh) and ../lookup-truth/results/genes/<b>.faa
 # and .dmnd (lookup-truth setup). Takes ../zymo-snv/results/<RUN>/genes.r{1,2}.tsv if zymo-snv has run, else runs
 # the same DIAMOND (--sensitive -F 15 --top 10, kfp-pileup call's fields).
-# Read, in results/ (tar it home: tar czf error-model-zymo.tgz results/*.tsv results/*/*.json results/*/*.txt):
-#   summary.tsv   run, arm, depth bin, group (one-strain or ecoli): targets, components, extra haplotypes, covered
-#                 columns, calls by rule, expected false of the P >= 0.5 calls
-#   model.tsv     run, Q char: e_read, against_majority (the truth's rate), bases, e_mol
-#   <RUN>/err0.json  the fitted model (cells: e_mol per change and fragment end); <RUN>/pick.txt, <RUN>/<arm>.txt logs
+# Read, in results/ (tar it home, with the per-site and haplotype files:
+#   tar czf error-model-zymo.tgz results/*.tsv results/*/*.txt results/*/work/targets.tsv results/*/*/out0.* \
+#       results/*/*/err0.json results/*/*/*.tsv results/*/work/call0/consensus.fna *.log)
+#   summary.tsv   run, arm, depth bin, group (one-strain, or D6331's ecoli): targets, components, extra haplotypes,
+#                 covered columns, calls by rule, expected false of the P >= 0.5 calls, and those calls by cause
+#                 (high alt frequency: consensus error; divergent molecules: another gene's reads; the rest)
+#   model.tsv     run, arm, Q char: e_read, the truth's rate (against_majority, and _close without divergent
+#                 molecules), bases, e_mol
+#   <RUN>/<arm>/  out0.{asm,msa,snv,cov}.tsv, err0.json (the fitted model); <RUN>/pick.txt, <RUN>/<arm>.txt logs
 source ../common.sh
 : "${RUN:?a Zymo run, e.g. ERR2984773}"
 case $RUN in
@@ -76,15 +82,22 @@ fi
     "$REPO/.venv/bin/kfp-pileup" call "$work/ref" "$work/call0" "$work/d0.r1.tsv" "$work/d0.r2.tsv" \
         --reads "$work/d0_1.fq" --reads "$work/d0_2.fq" --threads "$t" > "$out/call.txt" 2>&1
 tm=() && /usr/bin/time -v true 2>/dev/null && tm=(/usr/bin/time -v)  # GNU time: peak memory in <arm>.txt
-for eh in ${ARMS:-none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,sig,post}; do
+for eh in ${ARMS:-none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,post,div mol,bq,test,emix,model,sig,post}; do
     arm=${eh//,/+}
-    [[ -s $out/$arm/out0.msa.tsv ]] && continue
     [[ $eh == none ]] && eh=
-    echo "$(date +%T) $RUN $arm" >&2
-    rm -f "$work"/out0.* "$work"/err0.json
-    (cd "$work" && EH=$eh ${tm[@]+"${tm[@]}"} $PY "$METHODS" "$work" 0) > "$out/$arm.txt" 2>&1
-    $PY "$here/tally.py" "$work" "$RUN" "$arm" "$here/results"
-    mkdir -p "$out/$arm" && mv "$work"/out0.* "$out/$arm/" && { [[ ! -s $work/err0.json ]] || cp "$work/err0.json" "$out/"; }
+    if [[ ! -s $out/$arm/out0.msa.tsv ]]; then
+        echo "$(date +%T) $RUN $arm" >&2
+        rm -f "$work"/out0.* "$work"/err0.json
+        (cd "$work" && EH=$eh ${tm[@]+"${tm[@]}"} $PY "$METHODS" "$work" 0) > "$out/$arm.txt" 2>&1
+        rm -rf "$out/$arm" && mkdir -p "$out/$arm" && mv "$work"/out0.* "$out/$arm/"
+        [[ ! -s $work/err0.json ]] || mv "$work/err0.json" "$out/$arm/"
+    fi
+    $PY "$here/tally.py" "$work/targets.tsv" "$out/$arm" "$RUN" "$arm" "$b"
+done
+# every run's tables so far, rebuilt (a rerun replaces rows instead of adding them)
+for t in summary model; do
+    fs=(results/*/*/$t.tsv) && [[ -s ${fs[0]} ]] || continue
+    { head -n 1 "${fs[0]}" && tail -q -n +2 "${fs[@]}"; } > results/$t.tsv
 done
 column -t results/summary.tsv >&2
 [[ ! -s results/model.tsv ]] || column -t results/model.tsv >&2
