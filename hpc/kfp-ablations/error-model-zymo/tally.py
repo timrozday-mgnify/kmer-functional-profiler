@@ -8,7 +8,9 @@ Writes, in ARM_DIR:
   summary.tsv  run arm bin group targets asm_components asm_extra msa_extra columns p50 p90 test
                min3 expected_false_p50 (sum of 1 - P over the P >= 0.5 calls) p50_af50 (alt in at
                least half the molecules) p50_div (alt molecules more than DIVMAX from the consensus)
-               p50_rest
+               p50_rest; with EH polish or link (out0.link.tsv): mol (molecules), other_mol (those
+               link put in another haplotype), other_targets (targets with one), polished (columns
+               polish changed in call's consensus)
   model.tsv    run arm qchar e_read read_bases against_majority bases against_majority_close
                bases_close e_mol (if the arm fitted a model). In a one-strain sample
                against_majority is the error rate against the truth, plus reads of other genes;
@@ -40,6 +42,10 @@ COLS = [
     "p50_af50",
     "p50_div",
     "p50_rest",
+    "mol",
+    "other_mol",
+    "other_targets",
+    "polished",
 ]
 ORDER = ("<3", "3-8", "8-20", "20-50", ">=50", "?")
 
@@ -61,9 +67,9 @@ def main():
     for t in meta:
         acc[meta[t][1:]]["targets"] += 1
     haps = defaultdict(int)
-    for line in open(arm_dir / "out0.asm.tsv"):
+    for line in open(arm_dir / "out0.asm.tsv") if (arm_dir / "out0.asm.tsv").exists() else ():
         c, ts, *_ = line.split("\t")
-        haps[(c, ts)] += 1
+        haps[(c, ts)] += 1  # molpile has no asm route
     for (_, ts), n in haps.items():
         k = key(ts.split(","))
         acc[k]["asm_components"] += 1
@@ -73,6 +79,14 @@ def main():
         haps[line.split("\t", 1)[0]] += 1
     for t, n in haps.items():
         acc[key([t])]["msa_extra"] += n - 1
+    if (arm_dir / "out0.link.tsv").exists():
+        for line in list(open(arm_dir / "out0.link.tsv"))[1:]:
+            t, m, o, _, p, *_ = line.split("\t")
+            a = acc[key([t])]
+            a["mol"] += int(m)
+            a["other_mol"] += int(o)
+            a["other_targets"] += int(o) > 0
+            a["polished"] += int(p)
     if (arm_dir / "out0.snv.tsv").exists():
         for line in open(arm_dir / "out0.cov.tsv"):
             t, n = line.split()

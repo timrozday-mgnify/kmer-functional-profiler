@@ -18,7 +18,7 @@
 #   RUN=ERR2984773 sbatch run.sh
 #   for r in ERR2984773 SRR12324253 SRR12829160 ERR2935805 SRR23926920 SRR32629731; do RUN=$r sbatch -J kfp-error-model-$r run.sh; done
 #   PER=40  SEED=1  DIVMAX=0.03
-#   ARMS='none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,post,div mol,bq,test,emix,model,sig,post'
+#   ARMS='none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,post,div mol,bq,test,emix,model,post,polish mol,bq,test,emix,model,post,polish,link'
 #   An arm whose results/<RUN>/<arm>/out0.msa.tsv exists is only re-tallied; remove that directory to rerun it.
 #   BUNDLE=std|d6331   only for a run not among the six
 # Needs ../lookup-map/results/<RUN>/reads_{1,2}.fastq.gz (lookup-map run.sh) and ../lookup-truth/results/genes/<b>.faa
@@ -26,10 +26,11 @@
 # the same DIAMOND (--sensitive -F 15 --top 10, kfp-pileup call's fields).
 # Read, in results/ (tar it home, with the per-site and haplotype files:
 #   tar czf error-model-zymo.tgz results/*.tsv results/*/*.txt results/*/work/targets.tsv results/*/*/out0.* \
-#       results/*/*/err0.json results/*/*/*.tsv results/*/work/call0/consensus.fna *.log)
+#       results/*/*/err0.json results/*/*/summary.tsv results/*/*/model.tsv results/*/work/call0/consensus.fna *.log)
 #   summary.tsv   run, arm, depth bin, group (one-strain, or D6331's ecoli): targets, components, extra haplotypes,
 #                 covered columns, calls by rule, expected false of the P >= 0.5 calls, and those calls by cause
-#                 (high alt frequency: consensus error; divergent molecules: another gene's reads; the rest)
+#                 (high alt frequency: consensus error; divergent molecules: another gene's reads; the rest), and with polish or
+#                 link the molecules link put in another haplotype and the consensus columns polish changed
 #   model.tsv     run, arm, Q char: e_read, the truth's rate (against_majority, and _close without divergent
 #                 molecules), bases, e_mol
 #   <RUN>/<arm>/  out0.{asm,msa,snv,cov}.tsv, err0.json (the fitted model); <RUN>/pick.txt, <RUN>/<arm>.txt logs
@@ -82,7 +83,7 @@ fi
     "$REPO/.venv/bin/kfp-pileup" call "$work/ref" "$work/call0" "$work/d0.r1.tsv" "$work/d0.r2.tsv" \
         --reads "$work/d0_1.fq" --reads "$work/d0_2.fq" --threads "$t" > "$out/call.txt" 2>&1
 tm=() && /usr/bin/time -v true 2>/dev/null && tm=(/usr/bin/time -v)  # GNU time: peak memory in <arm>.txt
-for eh in ${ARMS:-none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,post,div mol,bq,test,emix,model,sig,post}; do
+for eh in ${ARMS:-none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,post,div mol,bq,test,emix,model,post,polish mol,bq,test,emix,model,post,polish,link}; do
     arm=${eh//,/+}
     [[ $eh == none ]] && eh=
     if [[ ! -s $out/$arm/out0.msa.tsv ]]; then

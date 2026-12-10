@@ -45,8 +45,20 @@ misestimated error model); the reads keep theirs.
         DIR/out<DEPTH>.snv.tsv, next to the pass/fail tests
   div   both: molecules more than DIVMAX (0.03) from the consensus (msa) or the column majority
         (estimate) are dropped, as reads of another gene rather than errors
+  polish msa: each column of call's consensus set to the base most of its molecules show
+        (polish()), before divergence, SNVs and haplotypes are taken against it
+  link  both: molecules carrying >= 2 repeated differences (in >= 2 molecules and, in msa, past
+        the SNV test against their column's errors), and those sharing those molecules'
+        differences (linked()), are another haplotype; within them the same again, up to 3
+        (split()). msa gives each its own sequence (its molecules' majority) after the
+        target's, and leaves their molecules out of the SNVs; estimate leaves them out too.
+        DIR/out<DEPTH>.link.tsv lists, per target, molecules, the other haplotypes', columns
+        they differ at, the columns polish changed, and the other haplotypes
   sig   e_mol per change and fragment position (within ENDW of a fragment end or not), in the
         frame of the strand mate 1 read (the damaged strand), instead of one rate for all
+
+ROUTES=asm,msa (default) or one of them; asm also writes DIR/out<DEPTH>.asmtime.tsv (per component:
+targets, pairs, haplotypes, seconds).
 
 usage: methods.py DIR DEPTH  ->  DIR/out<DEPTH>.{asm,msa}.tsv (component, targets, hap, pi, seq)
        (with EH model and no EMODEL, also DIR/err<DEPTH>.json)
@@ -85,6 +97,69 @@ def divergence(ob, ref):
     relative) at several percent."""
     cols = [c for c in ob if ref.get(c, "N") in "ACGT"]
     return sum(ob[c][0] != ref[c] for c in cols) / len(cols) if cols else 0.0
+
+
+def polish(s, obs):
+    """call's consensus s with each column set to the base most of its molecules (obs: [{col:
+    (base, ...)}]) show, where >= 2 do and that is more than half: call builds its consensus
+    from protein columns and gets some bases wrong. Returns (sequence, columns changed)."""
+    pile = defaultdict(Counter)
+    for ob in obs:
+        for c, o in ob.items():
+            pile[c][o[0]] += 1
+    x, n = list(s), 0
+    for c, cnt in pile.items():
+        b, k = cnt.most_common(1)[0]
+        if b != s[c] and b in "ACGT" and k >= 2 and 2 * k > sum(cnt.values()):
+            x[c], n = b, n + 1
+    return "".join(x), n
+
+
+def linked(reads, s, null=None):
+    """Molecules (reads: [{col: base}]) of another haplotype: those carrying >= 2 repeated
+    differences from s (two errors in one molecule, each repeated elsewhere, are rare; a
+    relative's read has several), then every molecule carrying a difference that >= 2 of those
+    show, until none join. Repeated: in >= 2 molecules and, given null ({col: molecules expected
+    to show a given other base by error}), past the SNV test (ALPHA), so depth does not make
+    errors repeat. Returns their indices."""
+    rec = Counter((c, b) for rd in reads for c, b in rd.items() if b != s[c] and b in "ACGT")
+    rec = {
+        (c, b)
+        for (c, b), n in rec.items()
+        if n >= 2 and (null is None or poisson_sf(n, null.get(c, 0.0)) < ALPHA)
+    }
+    off = {i for i, rd in enumerate(reads) if sum((c, b) in rec for c, b in rd.items()) >= 2}
+    while True:
+        alts = Counter(k for i in off for k in reads[i].items() if k in rec)
+        alts = {k for k, n in alts.items() if n >= 2}
+        more = {
+            i for i, rd in enumerate(reads) if i not in off and any(k in alts for k in rd.items())
+        }
+        if not more:
+            return off
+        off |= more
+
+
+def split(obs, s, depth=3):
+    """Haplotypes besides s's among molecules obs ([{col: (base, rate, fd, top)}]): linked()
+    against each column's expected errors, those molecules' majority as the sequence, then the
+    same within them (a third strain among the second's), up to depth. [(indices, sequence)]."""
+    if not depth:
+        return []
+    null = defaultdict(float)
+    for ob in obs:
+        for c, o in ob.items():
+            null[c] += pchange(*o[1:], "N", "N")
+    off = sorted(linked([{c: o[0] for c, o in ob.items()} for ob in obs], s, null))
+    if not off:
+        return []
+    os_ = [obs[i] for i in off]
+    seq, _ = polish(s, os_)
+    sub = split(os_, seq, depth - 1)
+    taken = {j for g, _ in sub for j in g}
+    return [([off[j] for j in range(len(off)) if j not in taken], seq)] + [
+        ([off[j] for j in g], q) for g, q in sub
+    ]
 
 
 EMOLT = {}  # e_mol per (near a fragment end, from, to) in mate 1's frame; else EMOL / 3
@@ -602,9 +677,20 @@ def estimate(d, depth, comps):
                     if len({o[0] for o in os_}) == 1:
                         pile[c][os_[0][0]] += 1
             major = {c: cnt.most_common(1)[0][0] for c, cnt in pile.items()}
-            for cols in mols.values():
-                close = divergence({c: os_[0] for c, os_ in cols.items()}, major) <= DIVMAX
-                if "div" in EH and not close:
+            off = (
+                linked(
+                    [{c: os_[0][0] for c, os_ in cols.items()} for cols in mols.values()],
+                    defaultdict(lambda: "N", major),
+                )
+                if "link" in EH
+                else set()
+            )
+            for i, cols in enumerate(mols.values()):
+                if "link" in EH:
+                    close = i not in off
+                else:
+                    close = divergence({c: os_[0] for c, os_ in cols.items()}, major) <= DIVMAX
+                if ("div" in EH or "link" in EH) and not close:
                     continue
                 for c, os_ in cols.items():
                     if sum(pile[c].values()) < 4:
@@ -767,11 +853,25 @@ def msa(d, depth, comps):
                     bad.add(c)
         for t, s in cs.items():
             obs = list(per[t].values())
+            npol, others = 0, []
+            if "polish" in EH:
+                s, npol = polish(s, obs)
             ref = dict(enumerate(s))
             divs = [divergence(ob, ref) for ob in obs]
             if "div" in EH:
                 obs = [ob for ob, x in zip(obs, divs, strict=True) if x <= DIVMAX]
                 divs = [x for x in divs if x <= DIVMAX]
+            if "link" in EH:  # other haplotypes' molecules: their own sequences, not SNVs on s
+                groups = split(obs, s)
+                off = {i for g, _ in groups for i in g}
+                n0 = len(obs)
+                others = [(len(g) / n0, q) for g, q in groups if g]
+                obs = [ob for i, ob in enumerate(obs) if i not in off]
+                divs = [x for i, x in enumerate(divs) if i not in off]
+                ocols = sum(a != b for _, q in groups for a, b in zip(s, q, strict=True))
+                LINK.append((t, n0, len(off), ocols, npol, len(others)))
+            elif "polish" in EH:
+                LINK.append((t, len(obs), 0, 0, npol, 0))
             reads = [{c: o[0] for c, o in ob.items()} for ob in obs]
             pile = defaultdict(Counter)
             for rd in reads:
@@ -824,7 +924,7 @@ def msa(d, depth, comps):
                     cols.append(c)
             cols.sort()
             if not cols or not reads:
-                res.append((targets, t, [(1.0, s)]))
+                res.append((targets, t, with_others([(1.0, s)], others)))
                 continue
             keep = [i for i, rd in enumerate(reads) if any(c in rd for c in cols)]
             kobs = [obs[i] for i in keep]
@@ -847,8 +947,18 @@ def msa(d, depth, comps):
                 for c, b in h.items():
                     x[c] = b
                 seqs.append((p, "".join(x)))
-            res.append((targets, t, sorted(seqs, reverse=True)))
+            res.append((targets, t, with_others(sorted(seqs, reverse=True), others)))
     return res
+
+
+LINK = []  # EH polish / link, per target: (target, molecules, another haplotype's, columns
+# where its sequence differs, columns polish changed)
+
+
+def with_others(haps, others):
+    """haps [(pi, seq)] with EH link's other haplotypes [(share, seq)] added after them."""
+    w = sum(x for x, _ in others)
+    return [(p * (1 - w), x) for p, x in haps] + others
 
 
 def main():
@@ -857,17 +967,36 @@ def main():
     if "model" in EH:
         em = os.environ.get("EMODEL")
         load_model(json.loads(Path(em).read_text()) if em else estimate(d, depth, comps))
+    routes = os.environ.get("ROUTES", "asm,msa").split(",")
     t0 = time.time()
-    with open(d / f"out{depth}.asm.tsv", "w") as f:
-        for ci, (targets, pairs) in enumerate(comps):
-            for h, (pi, seq) in enumerate(assemble(pairs)):
-                f.write(f"{ci}\t{','.join(targets)}\t{h}\t{pi:.4f}\t{seq}\n")
+    if "asm" in routes:
+        with (
+            open(d / f"out{depth}.asm.tsv", "w") as f,
+            open(d / f"out{depth}.asmtime.tsv", "w") as g,
+        ):
+            g.write("component\ttargets\tpairs\thaplotypes\tseconds\n")
+            for ci, (targets, pairs) in enumerate(comps):
+                tc = time.time()
+                haps = assemble(pairs)
+                g.write(
+                    f"{ci}\t{len(targets)}\t{len(pairs)}\t{len(haps)}\t{time.time() - tc:.3f}\n"
+                )
+                for h, (pi, seq) in enumerate(haps):
+                    f.write(f"{ci}\t{','.join(targets)}\t{h}\t{pi:.4f}\t{seq}\n")
     t1 = time.time()
+    if "msa" not in routes:
+        print(f"depth {depth}: {len(comps)} components; asm {t1 - t0:.1f} s")
+        return
     with open(d / f"out{depth}.msa.tsv", "w") as f:
         for targets, t, haps in msa(d, depth, comps):
             for h, (pi, seq) in enumerate(haps):
                 f.write(f"{t}\t{','.join(targets)}\t{h}\t{pi:.4f}\t{seq}\n")
     t2 = time.time()
+    if LINK:
+        (d / f"out{depth}.link.tsv").write_text(
+            "target\tmol\tother_mol\tother_cols\tpolished\tother_haps\n"
+            + "".join("\t".join(map(str, x)) + "\n" for x in LINK)
+        )
     if "post" in EH:
         alts = [x for x in SITES if x[2]]
         chances = Counter()

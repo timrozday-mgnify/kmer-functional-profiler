@@ -28,7 +28,8 @@ def fasta(path):
 
 
 def truth_sites(d, depth):
-    """{(target, col, base)} carried by a source, and {target: consensus}."""
+    """{(target, col, base)} carried by a source (every base, so a row judged against a polished
+    consensus base is judged right), {target: consensus}, and the cases' targets."""
     cons = fasta(d / f"call{depth}" / "consensus.fna")
     src = fasta(d / "sources.fna")
     by_case = {}
@@ -60,14 +61,14 @@ def truth_sites(d, depth):
                 n, num = int(num), ""
                 if ch in "M=X":
                     for k in range(n):
-                        if cons[ref][r + k] in "ACGT" and f[9][q + k] != cons[ref][r + k]:
+                        if cons[ref][r + k] in "ACGT":
                             real.add((ref, r + k, f[9][q + k]))
                     r, q = r + n, q + n
                 elif ch in "IS":
                     q += n
                 elif ch in "DN":
                     r += n
-    return real, set(by_case)
+    return real, cons, set(by_case)
 
 
 PCOL = ""  # "t": P(real) with the per-target prior
@@ -81,8 +82,14 @@ def main():
         del sys.argv[2]
     bins = (0, 0.01, 0.1, 0.5, 0.9, 0.99, 1.0001)
     for depth in sys.argv[2:]:
-        real, targets = truth_sites(d, depth)
+        carried, cons, targets = truth_sites(d, depth)
         lines = open(d / f"out{depth}.snv.tsv").read().splitlines()
+        # each column's base the rows were called against (EH polish may have changed call's)
+        used = {(t, c): cons[t][c] for t, c, _ in carried}
+        for line in lines[2:]:
+            t, c, r, *_ = line.split("\t")
+            used[(t, int(c))] = r
+        real = {(t, c, b) for t, c, b in carried if b != used[(t, c)]}
         rows = []
         for line in lines[2:]:
             t, c, _, a, x, n, _, p, pt, ts, ma, *_ = line.split("\t")
