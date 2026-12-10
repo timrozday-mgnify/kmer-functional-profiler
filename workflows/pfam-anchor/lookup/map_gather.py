@@ -156,7 +156,7 @@ def cover(m, protein, gap, pos, plen_of, want, scales, iters):
     rnt = int(np.abs(qnt).max()) if qnt.size else 0  # ponytail: one read length, the longest
     plen = plen_of(uniq)
     np.maximum.at(plen, p, hi.astype(np.int64))  # a line past the faa's length, or none read
-    nm = int(m[-1]) + 1
+    nm = int(m.max()) + 1 if m.size else 0  # m is not in order: group_by shuffles a chunk
     idx = want["i"].to_numpy()
     out, info = {}, {}
     for sc in scales:
@@ -266,7 +266,7 @@ def gather(m, protein, gap, want, n0, scales, weights, iters):
     uniq, p = np.unique(protein, return_inverse=True)
     del protein
     p = p.astype(np.int32)
-    nm = int(m[-1]) + 1
+    nm = int(m.max()) + 1 if m.size else 0  # m is not in order: group_by shuffles a chunk
     look = (
         pl.DataFrame({"protein": uniq})
         .join(n0, on="protein", how="left", maintain_order="left")["n"]
