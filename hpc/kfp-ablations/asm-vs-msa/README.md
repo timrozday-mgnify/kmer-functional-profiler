@@ -414,6 +414,11 @@ at 20×. Sites given P = 0.01–0.1 are real 6–15% of the time (mean P 0.02–
 4. **Assembly:** `bq` on that model at 12–20×, and the branch cut with molecules at 50× and
    above. The switch should follow depth, like k does.
 
+**On real reads:** `../error-model-zymo` runs all of this on the six Zymo mocks against their
+own proteins, where every extra haplotype and called SNV is false (but D6331's E. coli). It
+checks the fitted model against the error rate the truth gives, and false calls against their
+expected count, by depth bin.
+
 **Not done.**
 - P(real) for the assembly route (per branch arm, from the same likelihood), and calibrating the
   middle bins: a spectrum with a floor at the library's low-frequency end, and the variant

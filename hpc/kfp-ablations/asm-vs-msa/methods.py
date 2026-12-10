@@ -98,6 +98,11 @@ def fastq(path):
             yield h[1:].split()[0], s, f.readline().strip()
 
 
+def pair_name(q):
+    """A mate's name without the /1 or /2 some FASTQ files end it with."""
+    return q[:-2] if q[-2:] in ("/1", "/2") else q
+
+
 def recruit(d, depth):
     """components: [(targets, {pair: (oriented mate1, oriented mate2, their qualities, whether
     the frame is mate 1's strand)})]"""
@@ -106,7 +111,7 @@ def recruit(d, depth):
     for m in (1, 2):
         for line in open(d / f"d{depth}.r{m}.tsv"):
             f = line.split("\t")
-            q, t, bits, fr = f[0], f[1], float(f[2]), int(f[7])
+            q, t, bits, fr = pair_name(f[0]), f[1], float(f[2]), int(f[7])
             hits[q].add(t)
             cur = frame.setdefault((q, m), {})
             if t not in cur or bits > cur[t][0]:
@@ -114,6 +119,7 @@ def recruit(d, depth):
     reads = {}
     for m in (1, 2):
         for name, s, qs in fastq(d / f"d{depth}_{m}.fq"):
+            name = pair_name(name)
             if name in hits:
                 reads[(name, m)] = (s, qs)
     # components by shared pairs
@@ -563,6 +569,7 @@ def estimate(d, depth, comps):
     show a base that no other molecule at the column shows. Columns of >= 4 molecules."""
     cons = consensus(d, depth)
     rd, rn, me, mn = Counter(), Counter(), Counter(), Counter()
+    td, tn = Counter(), Counter()  # every read base against the majority: the check
     for targets, pairs in comps:
         cs = {t: cons[t] for t in targets if t in cons}
         if not cs:
@@ -580,9 +587,14 @@ def estimate(d, depth, comps):
                         pile[c][os_[0][0]] += 1
             for cols in mols.values():
                 for c, os_ in cols.items():
-                    if len(os_) < 2 or sum(pile[c].values()) < 4:
+                    if sum(pile[c].values()) < 4:
                         continue
                     ref = pile[c].most_common(1)[0][0]
+                    for b, qc, _, _ in os_:
+                        tn[qc] += 1
+                        td[qc] += b != ref
+                    if len(os_) < 2:
+                        continue
                     for i, (b, qc, _, _) in enumerate(os_):
                         if all(o[0] == ref for j, o in enumerate(os_) if j != i):
                             rn[qc] += 1
@@ -624,6 +636,10 @@ def estimate(d, depth, comps):
             "mol_events": sum(me.values()),
             "mol_bases": sum(mn.values()),
         },
+        # every read base against the column's majority (>= 4 molecules), per Q char: in a
+        # one-strain sample this is the error rate measured against the truth, which the model,
+        # e_read + e_mol, should match without having seen it
+        "against_majority": {c: [td[c], tn[c]] for c in sorted(tn)},
     }
     (d / f"err{depth}.json").write_text(json.dumps(model, indent=1))
     return model
@@ -822,6 +838,10 @@ def main():
         for x in SITES:
             if not x[2]:
                 chances[x[0]] += 3
+        cov = Counter(x[0] for x in SITES if not x[2])
+        (d / f"out{depth}.cov.tsv").write_text(
+            "".join(f"{t}\t{n}\n" for t, n in sorted(cov.items()))
+        )
         pl, pt, prior, w = posteriors([x[6] for x in alts], [x[0] for x in alts], chances)
         with open(d / f"out{depth}.snv.tsv", "w") as f:
             spec = " ".join(f"{fr:.3g}:{x:.2f}" for fr, x in zip(FGRID, w, strict=True) if x > 0.02)
