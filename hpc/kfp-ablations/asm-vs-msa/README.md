@@ -277,17 +277,92 @@ which have no variants, so every one is error):
 - **Pileup:** the plan's binomial column screen (`test`) is a speed-up (fewer columns for the
   expensive callers); on `flat`, `qmol` and `stress` it neither helps nor hurts accuracy.
 
-**Suggested shape for error handling in assembly:** `mol,bq`, with `EMOL` estimated per library
-(the plan's §5.5: mismatches both mates of an overlapping pair carry), and the Q table from the
-stop anchor. Where `EMOL` is unknown, collapse molecules and err high.
+**One error model per library (`model`, `sig`).** Both routes now take the error model from
+the library rather than from constants, and share it. `estimate()` maps every recruited pair to
+call's consensus once and collects, over all targets:
+- `e_read` per Q char: a read's disagreement with the rest of its molecule (mates over their
+  overlap, duplicates), where the rest agree with the column's majority;
+- `e_mol`: molecules whose reads all show a base no other molecule at the column shows
+  (columns of >= 4 molecules), as a rate per change (from > to, in the frame of the strand mate
+  1 read, which is the damaged strand) times a factor for fragment position (within 10 nt of an
+  end or not), each pooled over the other. Each cell has too few events on its own.
+
+It is saved as `err<depth>.json`. The asm branch test (`bq`) and the pileup's column test
+(`test`) and mixture (`emix`) all read it through one function, `pchange(Q rate, fragment-end
+distance, strand, from, to)`. `EMODEL=path` uses a model from another read set of the same
+library.
+
+Recovery of the simulated `prep` model (rates per base):
+
+| | Q `-` / `:` / `B` / `G` | e_mol, pooled | mid G>T / C>T / A>G | end G>T / C>T / A>G |
+|---|---|---|---|---|
+| simulated | 6.7e-2 / 3.1e-3 / 5.6e-4 / 1.2e-4 | about 1.2e-3 | 6.7e-4 / 8.3e-4 / 3.3e-4 | 2.7e-3 / 3.3e-3 / 1.3e-3 |
+| from 50× (236 molecule events) | 6.6e-2 / 2.7e-3 / 4.6e-4 / 1.3e-4 | 1.03e-3 | 5.2e-4 / 7.6e-4 / 2.2e-4 | 1.8e-3 / 2.6e-3 / 7.6e-4 |
+| from 8× (45 events) | 5.2e-2 / 2.3e-3 / 2.9e-4 / 1.3e-4 | 1.17e-3 | 6.0e-4 / 9.0e-4 / 6.9e-4 | 1.3e-3 / 1.9e-3 / 1.4e-3 |
+
+The fragment-end factor comes out at 2.5–3 against 4 simulated.
+
+**Results with the estimated model** (`preplo` is `prep` at 8× and 12×; same library, read
+again). Asm rows use `mol,bq`; pileup rows use `mol,test,emix`.
+
+| set, depth | route | handling | recovered / false / extra | recall |
+|---|---|---|---|---|
+| prep 20× | asm | none | 25 / 22 / 43 | 0.65 / 0.47 |
+| prep 20× | asm | `EMOL` 1.2e-3 set by hand, or `model`, or `model,sig` | 25 / 12 / 9 | 0.48 / 0.53 |
+| prep 20× | asm | `mol` only (8% branch cut) | 25 / 13 / 11 | 0.58 / 0.48 |
+| prep 50× | asm | none | 28 / 8 / 18 | 0.97 / 0.54 |
+| prep 50× | asm | hand, `model` or `model,sig` | 29 / 11 / 4 | 0.96–0.97 / 0.62 |
+| prep 50× | asm | `mol` only | 32 / 5 / 5 | 0.97 / 0.78 |
+| preplo 12× | asm | none | 18 / 41 / 31 | 0.44 / 0.40 |
+| preplo 12× | asm | hand, `model,sig`, or the 50× model | 19 / 26–27 / 7–9 | 0.61–0.63 / 0.34–0.40 |
+| preplo 8× | asm | none | 13 / 32 / 21 | 0.34 / 0.21 |
+| preplo 8× | asm | hand, `model,sig`, or the 50× model | 11 / 19–20 / 10–11 | 0.17–0.20 / 0.13–0.14 |
+| preplo 8× | pileup | none | 15 / 15 / 2 | 0.49 / 0.25 |
+| preplo 8× | pileup | hand, `model`, `model,sig`, or the 50× model | 19 / 12 / 3 | 0.61 / 0.29–0.32 |
+| preplo 12× | pileup | none | 18 / 15 / 1 | 0.67 / 0.37 |
+| preplo 12× | pileup | hand, `model`, `model,sig`, or the 50× model | 20–21 / 9–10 / 1–2 | 0.79–0.84 / 0.37 |
+| prep 20×, 50× | pileup | hand, or `model,sig` | 22 / 11 / 1, 24 / 11 / 4 | 0.85 / 0.43, 0.77 / 0.69 |
+
+**Reading.**
+- **The estimated model replaces the hand-set one with no loss.** `model` gives the same calls
+  as `EMOL` set to the simulated value, on both routes and at every depth. The error model needs
+  no tuning knob, which is the point: a real library's `EMOL` is unknown.
+- **The library estimate is good enough even from 8×**, because it pools every target: 45
+  molecule events over 18 targets put the pooled `e_mol` within 5% of the simulated value. A
+  model estimated from the 50× reads of the same library gives identical calls at 8× and 12×.
+  What would fail is estimating per target or per component (about 2–3 events each here). So
+  the answer to "estimate once and share" is yes. It should be one artefact per library,
+  estimated over all targets and consumed by every step that needs a null.
+- **Per-signature `e_mol` (`sig`) changes nothing measurable here.** With molecules counted,
+  an error copy is almost always one molecule, and one molecule never passes the test whatever
+  the per-base rate (p ≈ the expected count, about 1e-3 against α = 1e-5). Signatures will matter
+  where damage recurs at a site: at high depth, at damage hotspots, and for the per-call
+  posterior at 1–2× (the plan's §11), where they move a single observation's confidence by the
+  4× end factor. They don't recover the minor-strain recall lost at 20×. That loss is set by α
+  and depth, not by the model.
+- **At low depth the pileup route gains most.** At 8× `mol,test,emix` recovers 19 of 44
+  against 15, with fewer false haplotypes (15→12) and strain2 recall 0.49→0.61. Assembly at 8×
+  recovers 11–13, and its test trades recall for false haplotypes. At 12× it is the same
+  picture (pileup 20–21 recovered, 9–10 false).
+- **At 50×, `mol` alone beats `mol,bq` in assembly.** It recovers 32 against 29, with 5 false
+  against 11 and strain3 recall 0.78 against 0.62, at nearly the same extras (5 against 4). The
+  branch test pays off at 12–20×, where `mol` alone leaves more extras (20×: 11 against 9;
+  12×: 16 against 7–9).
+
+**Suggested shape for error handling.**
+1. **One error model per library.** Estimate it once from all recruited pairs, from molecule
+   concordance (here) or the stop anchor and mate overlap (the plan's §5.5 and §11). Save it next
+   to the sample's outputs and pass it to every step that needs a null.
+2. **Count molecules everywhere.**
+3. **Pileup, the low-depth route:** `test` and `emix` on that model.
+4. **Assembly:** `bq` on that model at 12–20×, and the branch cut with molecules at 50× and
+   above. The switch should follow depth, like k does.
 
 **Not done.**
-- `bq` uses one `EMOL` per library. The prep signatures (fragment-end position, G>T / C>T,
-  read orientation) could set it per base, as the plan's `e_mol(op, context, fragment position,
-  orientation)`; `prep` simulates them but nothing here uses them.
-- The effect-spectrum precision estimate (nonsense calls scaled by opportunity, the plan's §3)
-  needs translated calls and opportunity counts; the strains here carry no nonsense, so it could
-  be scored.
+- The per-call posterior: reporting each SNV's P(real) from the model instead of only a
+  pass/fail test. It is where `sig` would show, especially at 1–3×.
+- The effect-spectrum precision estimate (nonsense calls scaled by opportunity, the plan's §3).
+  It needs translated calls and opportunity counts; the strains here carry no nonsense.
 
 ## Reading
 
@@ -330,5 +405,6 @@ python score.py DIR 8 20 50
 python exclude.py <d> [CUT]                  # in DIR; CUT defaults to 90
 # sequencing error: ERRMODEL=qmol [ESCALE=4 DUP=0.2] make_sim.py ... 20 50 into a new DIR,
 # DIAMOND and call as above, then EH=mol,bq,... [EMOL=..] [QSCALE=..] methods.py DIR <d>
-# prep error: ERRMODEL=qmol EMOL=1e-3 ENDS=4 DUP=0.2 OPMIX=1 make_sim.py ... 20 50
+# prep error: ERRMODEL=qmol EMOL=1e-3 ENDS=4 DUP=0.2 OPMIX=1 make_sim.py ... 20 50 (8 12 for preplo)
+# estimated model: EH=...,model[,sig] methods.py DIR <d> writes DIR/err<d>.json; EMODEL=that.json reuses it
 ```
