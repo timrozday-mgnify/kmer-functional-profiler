@@ -15,6 +15,28 @@ msa  call's nucleotide consensus per target (DIAMOND's columns, reference-guided
      consensuses), substitution columns with >= 3 alt reads and >= MIN_AF, then a mixture of
      K <= 4 haplotypes over those columns by BIC (the step-9 / CliqueSNV kind of phasing).
 
+Error handling (EH, comma-separated; none by default), after sequencing-error-model's
+pfam_snv_calling.md: a base's error rate is its library's measured rate for its Q bin (QRATE,
+never 10^(-Q/10)) plus a Q-blind per-molecule rate EMOL; a disagreement is never settled by Q.
+  mol   the unit is the molecule: duplicate pairs (same oriented 20-base ends) are one, mates
+        and duplicates count a k-mer once (asm) or a column once, dropped where they disagree
+        (msa)
+  q     asm: k-mers holding a q:0+ base are not counted
+  qt    asm: a solid k-mer also needs one occurrence without a q:0+ base (errors at low-Q
+        bases cannot make their own k-mers solid; coverage is kept)
+  btest asm: a branch arm is kept when its coverage is past the Poisson tail (ALPHA_B) of the
+        errors the branch's total coverage would give at the library's mean measured rate,
+        replacing the REL cut (DADA2's abundance test, on branches)
+  bq    btest with per-base Q: each arm's molecules are counted at the base where the arms
+        part, and its null is the branch's molecules times the arm's own mean measured rate
+        there (DADA2 takes the variant's own qualities the same way); mates and duplicates
+        agreeing on the base are one molecule with their rates multiplied
+QSCALE multiplies the table methods.py uses and EMOL sets the per-molecule rate it assumes (a
+misestimated error model); the reads keep theirs.
+  test  msa: a column is variable when an allele's molecule count is past the Poisson tail
+        (ALPHA) of the error it would take, replacing MIN_ALT
+  emix  msa: the mixture uses each observation's own error rate instead of 0.01
+
 usage: methods.py DIR DEPTH  ->  DIR/out<DEPTH>.{asm,msa}.tsv (component, targets, hap, pi, seq)
 """
 
@@ -33,6 +55,12 @@ from pathlib import Path
 K, REL, MIN_PI, SHARE, BEAM = int(os.environ.get("K", 31)), 0.08, 0.03, 0.2, 64
 MIN_AF, MIN_ALT = 0.05, 3
 COMP = str.maketrans("ACGTN", "TGCAN")
+EH = set(filter(None, os.environ.get("EH", "").split(",")))
+# a library's measured error per Q bin (here the simulator's: make_sim.py QRATE); "I" is the
+# flat simulation's 0.2%. EMOL: the per-molecule rate, which Q does not see.
+QRATE = {"-": 6.7e-2, ":": 3.1e-3, "B": 5.6e-4, "G": 1.2e-4, "I": 2e-3}
+QRATE = {c: r * float(os.environ.get("QSCALE", 1)) for c, r in QRATE.items()}
+EMOL, ALPHA, ALPHA_B, QBAD = float(os.environ.get("EMOL", 2e-4)), 1e-4, 1e-5, 1e-2
 
 
 def rc(s):
@@ -44,12 +72,12 @@ def fastq(path):
     with op(path, "rt") as f:
         while h := f.readline():
             s = f.readline().strip()
-            f.readline(), f.readline()
-            yield h[1:].split()[0], s
+            f.readline()
+            yield h[1:].split()[0], s, f.readline().strip()
 
 
 def recruit(d, depth):
-    """components: [(targets, {pair: (oriented mate1, oriented mate2)})]"""
+    """components: [(targets, {pair: (oriented mate1, oriented mate2, their qualities)})]"""
     frame = {}  # (pair, mate) -> (target -> best (bits, frame))
     hits = defaultdict(set)
     for m in (1, 2):
@@ -62,9 +90,9 @@ def recruit(d, depth):
                 cur[t] = (bits, fr)
     reads = {}
     for m in (1, 2):
-        for name, s in fastq(d / f"d{depth}_{m}.fq"):
+        for name, s, qs in fastq(d / f"d{depth}_{m}.fq"):
             if name in hits:
-                reads[(name, m)] = s
+                reads[(name, m)] = (s, qs)
     # components by shared pairs
     pairs_of = defaultdict(set)
     for q, ts in hits.items():
@@ -101,8 +129,8 @@ def recruit(d, depth):
                         best = (bits, m, fr)
             _, m, fr = best
             fwd1 = (fr > 0) == (m == 1)  # mate 1 on the coding strand as read
-            r1, r2 = reads[(q, 1)], reads[(q, 2)]
-            pairs[q] = (r1, rc(r2)) if fwd1 else (r2, rc(r1))
+            (r1, q1), (r2, q2) = reads[(q, 1)], reads[(q, 2)]
+            pairs[q] = (r1, rc(r2), q1, q2[::-1]) if fwd1 else (r2, rc(r1), q2, q1[::-1])
         out.append((sorted(targets), pairs))
     return out
 
@@ -154,16 +182,67 @@ def unitigs(kmers):
     return tigs, out, inn, cov, where
 
 
-def clean(kmers):
-    """Drop error branches (and tips) below REL of the strongest alternative, until stable."""
+def site_support(pairs, wanted):
+    """{(k-mer, offset): [error rate per molecule showing it]}: the rate of the base at offset,
+    multiplied over the molecule's reads that show the k-mer, plus EMOL."""
+    out = defaultdict(list)
+    for qs in molecules(pairs).values():
+        seen = {}
+        for q in qs:
+            r1, r2, q1, q2 = pairs[q]
+            for s, ql in ((r1, q1), (r2, q2)):
+                for i in range(len(s) - K + 1):
+                    for off in wanted.get(s[i : i + K], ()):
+                        key = (s[i : i + K], off)
+                        seen[key] = seen.get(key, 1.0) * QRATE.get(ql[i + off], 2e-3)
+        for key, e in seen.items():
+            out[key].append(e + EMOL)
+    return out
+
+
+def clean(kmers, ebar=None, pairs=None):
+    """Drop error branches (and tips) below REL of the strongest alternative (or, given the mean
+    error rate ebar, not past what error explains; given pairs, by each arm's own Q at the
+    parting base), until stable."""
     while True:
         tigs, out, inn, cov, where = unitigs(kmers)
         drop = set()
+        sup = None
+        if pairs is not None:  # an out-arm parts at its first k-mer's last base, an in-arm at
+            wanted = defaultdict(set)  # its last k-mer's first
+            for u in range(len(tigs)):
+                for v in out[u] if len(out[u]) > 1 else ():
+                    wanted[tigs[v][:K]].add(K - 1)
+                for v in inn[u] if len(inn[u]) > 1 else ():
+                    wanted[tigs[v][-K:]].add(0)
+            sup = site_support(pairs, wanted)
         for u in range(len(tigs)):
-            for nb, back in ((out[u], inn), (inn[u], out)):
-                if len(nb) > 1:
+            for nb, back, side in ((out[u], inn, 1), (inn[u], out, 0)):
+                if len(nb) > 1 and sup is not None:
+                    obs = {
+                        v: sup.get((tigs[v][:K], K - 1) if side else (tigs[v][-K:], 0), [])
+                        for v in nb
+                    }
+                    n = sum(len(o) for o in obs.values())
+                    drop |= {
+                        v
+                        for v, o in obs.items()
+                        if len(back[v]) == 1
+                        and (not o or poisson_sf(len(o), n * sum(o) / len(o) / 3) >= ALPHA_B)
+                    }
+                elif len(nb) > 1:
                     top = max(cov[v] for v in nb)
-                    drop |= {v for v in nb if cov[v] < REL * top and len(back[v]) == 1}
+                    lam = sum(cov[v] for v in nb) * ebar / 3 if ebar else 0
+                    drop |= {
+                        v
+                        for v in nb
+                        if len(back[v]) == 1
+                        and (
+                            poisson_sf(round(cov[v]), lam) >= ALPHA_B
+                            if ebar
+                            else cov[v] < REL * top
+                        )
+                    }
         # short dead-end tips of low coverage
         for u in range(len(tigs)):
             if (not out[u] or not inn[u]) and len(tigs[u]) < 2 * K:
@@ -187,23 +266,60 @@ def thread(seq, where):
     return path
 
 
+def molecules(pairs):
+    """{molecule: [pair]}: duplicates share both oriented 20-base ends (reference-free)."""
+    out = defaultdict(list)
+    for q, (r1, r2, *_) in pairs.items():
+        out[(r1[:20], r2[-20:]) if "mol" in EH else q].append(q)
+    return out
+
+
+def kmers_of(s, qs, trusted=False):
+    bad = [i for i, c in enumerate(qs) if QRATE.get(c, 0) > QBAD] if trusted or "q" in EH else []
+    out, j = [], 0
+    for i in range(len(s) - K + 1):
+        while j < len(bad) and bad[j] < i:
+            j += 1
+        if j == len(bad) or bad[j] >= i + K:
+            out.append(s[i : i + K])
+    return out
+
+
 def assemble(pairs):
     counts = Counter()
-    for r1, r2 in pairs.values():
-        for s in (r1, r2):
-            for i in range(len(s) - K + 1):
-                counts[s[i : i + K]] += 1
-    kmers = {x: c for x, c in counts.items() if c >= 2}
+    if "mol" in EH:  # each molecule counts a k-mer once, over its mates and duplicates
+        for qs in molecules(pairs).values():
+            counts.update(
+                {
+                    x
+                    for q in qs
+                    for s, ql in zip(pairs[q][:2], pairs[q][2:], strict=True)
+                    for x in kmers_of(s, ql)
+                }
+            )
+    else:
+        for r1, r2, q1, q2 in pairs.values():
+            for s, ql in ((r1, q1), (r2, q2)):
+                counts.update(kmers_of(s, ql))
+    trust = set()
+    if "qt" in EH:
+        for r1, r2, q1, q2 in pairs.values():
+            trust.update(kmers_of(r1, q1, True), kmers_of(r2, q2, True))
+    kmers = {x: c for x, c in counts.items() if c >= 2 and ("qt" not in EH or x in trust)}
     if not kmers:
         return []
-    tigs, out, inn, cov, where = clean(kmers)
+    ebar = None
+    if "btest" in EH:
+        qs = "".join(q1 + q2 for _, _, q1, q2 in pairs.values())
+        ebar = sum(QRATE.get(c, 2e-3) for c in qs) / len(qs) + EMOL
+    tigs, out, inn, cov, where = clean(kmers, ebar, pairs if "bq" in EH else None)
     alt = defaultdict(set)  # arms of the same branch point
     for u in range(len(tigs)):
         for nb in (out[u], inn[u]):
             if len(nb) > 1:
                 for v in nb:
                     alt[v] |= nb - {v}
-    sets = [set(thread(r1, where)) | set(thread(r2, where)) for r1, r2 in pairs.values()]
+    sets = [set(thread(r1, where)) | set(thread(r2, where)) for r1, r2, *_ in pairs.values()]
     by_tig = defaultdict(list)
     for i, s in enumerate(sets):
         for u in s:
@@ -286,8 +402,8 @@ def consensus(d, depth):
     return seqs
 
 
-def cigar_walk(pos, cigar, seq):
-    """ref position (0-based) -> read base, substitutions and matches only."""
+def cigar_walk(pos, cigar, seq, qual):
+    """ref position (0-based) -> (read base, its error rate), substitutions and matches only."""
     out, r, q = {}, pos, 0
     num = ""
     for ch in cigar:
@@ -298,7 +414,7 @@ def cigar_walk(pos, cigar, seq):
         num = ""
         if ch in "M=X":
             for k in range(n):
-                out[r + k] = seq[q + k]
+                out[r + k] = (seq[q + k], QRATE.get(qual[q + k], 2e-3))
             r, q = r + n, q + n
         elif ch in "IS":
             q += n
@@ -307,10 +423,12 @@ def cigar_walk(pos, cigar, seq):
     return out
 
 
-def mixture(reads, cols, ref, seed=0):
-    """reads: [{col: base}], cols: variable columns. Best K by BIC: [(pi, {col: base})]."""
+def mixture(reads, cols, ref, errs=None, seed=0):
+    """reads: [{col: base}], cols: variable columns, errs: [{col: error rate}] (else 0.01).
+    Best K by BIC: [(pi, {col: base})]."""
     rng = random.Random(seed)
-    n, e = len(reads), 0.01
+    n = len(reads)
+    errs = errs or [dict.fromkeys(rd, 0.01) for rd in reads]
     best = None
     for k in range(1, 5):
         top = None
@@ -325,11 +443,11 @@ def mixture(reads, cols, ref, seed=0):
             pi = [1 / k] * k
             for _ in range(60):
                 ll, resp = 0.0, []
-                for rd in reads:
+                for i, rd in enumerate(reads):
                     lk = [
                         pi[h]
                         * math.prod(
-                            (1 - e) if haps[h][c] == b else e / 3
+                            (1 - errs[i][c]) if haps[h][c] == b else errs[i][c] / 3
                             for c, b in rd.items()
                             if c in haps[h]
                         )
@@ -358,6 +476,16 @@ def mixture(reads, cols, ref, seed=0):
     return list(zip(best[1], best[2], strict=True))
 
 
+def poisson_sf(x, lam):
+    """P(X >= x), X ~ Poisson(lam)."""
+    term = math.exp(-lam)
+    cdf = 0.0
+    for k in range(x):
+        cdf += term
+        term *= lam / (k + 1)
+    return max(0.0, 1 - cdf)
+
+
 def msa(d, depth, comps):
     cons = consensus(d, depth)
     res = []
@@ -370,34 +498,60 @@ def msa(d, depth, comps):
         fq = d / "tmp_reads.fa"
         fq.write_text(
             "".join(
-                f">{q}/{m}\n{s}\n" for q, (r1, r2) in pairs.items() for m, s in ((1, r1), (2, r2))
+                f">{q}~{m}\n{s}\n"
+                for q, (r1, r2, *_) in pairs.items()
+                for m, s in ((1, r1), (2, r2))
             )
         )
+        mol_of = {q: m for m, qs in molecules(pairs).items() for q in qs}
         sam = subprocess.run(
             ["minimap2", "-ax", "sr", "--secondary=no", str(fa), str(fq)],
             capture_output=True,
             text=True,
             check=True,
         ).stdout
-        per = defaultdict(lambda: defaultdict(dict))  # target -> pair -> {col: base}
+        per = defaultdict(lambda: defaultdict(dict))  # target -> molecule -> {col: (base, err)}
+        clash = defaultdict(set)  # (target, molecule) -> columns its reads disagree on
         for line in sam.splitlines():
             if line[0] == "@":
                 continue
             f = line.split("\t")
             if int(f[1]) & 0x904 or f[2] == "*":
                 continue
-            per[f[2]][f[0].rsplit("/", 1)[0]].update(cigar_walk(int(f[3]) - 1, f[5], f[9]))
+            q, m = f[0].rsplit("~", 1)  # minimap2 strips /1 and /2
+            obs = cigar_walk(int(f[3]) - 1, f[5], f[9], pairs[q][1 + int(m)])
+            if "mol" not in EH:
+                per[f[2]][q].update(obs)
+                continue
+            cur, bad = per[f[2]][mol_of[q]], clash[(f[2], mol_of[q])]
+            for c, (b, e) in obs.items():
+                if c in bad:
+                    continue
+                if c not in cur:
+                    cur[c] = (b, e)
+                elif cur[c][0] == b:  # reads of one molecule agree: per-read error must repeat
+                    cur[c] = (b, cur[c][1] * e)
+                else:  # never settled by Q: the molecule says nothing here
+                    del cur[c]
+                    bad.add(c)
         for t, s in cs.items():
-            reads = list(per[t].values())
-            pile = defaultdict(Counter)
-            for rd in reads:
+            obs = list(per[t].values())
+            reads = [{c: b for c, (b, _) in o.items()} for o in obs]
+            errs = [{c: e + EMOL for c, (_, e) in o.items()} for o in obs]
+            pile, null = defaultdict(Counter), Counter()
+            for rd, er in zip(reads, errs, strict=True):
                 for c, b in rd.items():
                     pile[c][b] += 1
+                    null[c] += er[c] / 3  # expected molecules showing one given wrong base
             cols = []
             for c, cnt in pile.items():
                 tot = sum(cnt.values())
                 alt = [
-                    b for b, x in cnt.items() if b != s[c] and x >= MIN_ALT and x >= MIN_AF * tot
+                    b
+                    for b, x in cnt.items()
+                    if b != s[c]
+                    and x >= MIN_AF * tot
+                    and (poisson_sf(x, null[c]) < ALPHA if "test" in EH else x >= MIN_ALT)
                 ]
                 if alt:
                     cols.append(c)
@@ -405,10 +559,14 @@ def msa(d, depth, comps):
             if not cols or not reads:
                 res.append((targets, t, [(1.0, s)]))
                 continue
+            keep = [i for i, rd in enumerate(reads) if any(c in rd for c in cols)]
             haps = mixture(
-                [{c: rd[c] for c in cols if c in rd} for rd in reads if any(c in rd for c in cols)],
+                [{c: reads[i][c] for c in cols if c in reads[i]} for i in keep],
                 cols,
                 s,
+                [{c: errs[i][c] for c in cols if c in reads[i]} for i in keep]
+                if "emix" in EH
+                else None,
             )
             seqs = []
             for p, h in haps:

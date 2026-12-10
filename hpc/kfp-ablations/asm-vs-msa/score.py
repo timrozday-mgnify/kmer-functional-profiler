@@ -4,7 +4,9 @@ Per source: its best reconstruction (local alignment of the CDS; most CDS covere
 fewest differences), the CDS share covered, differences in the covered part, recovered when
 covered >= 0.9 and <= 2 differences; for a strain's B or C, the share of its SNV sites
 (against A) that reconstruction carries. Per case: reconstructions matching no source
-(covered < 0.5 or > 2 differences: chimeras, the wrong relative, noise) and duplicates.
+(covered < 0.5 or > 2 differences: chimeras, the wrong relative, noise), extra ones (near
+copies of a source that is already matched: haplotypes split off by errors), and the
+differences the recovered sources' reconstructions carry.
 
 usage: score.py DIR DEPTH...
 """
@@ -60,7 +62,7 @@ for depth in sys.argv[2:]:
             for case, (_, rs) in refs.items():
                 if rs & set(targets.split(",")):
                     recs[case].append((float(pi), seq))
-        tot = defaultdict(lambda: [0, 0, 0, 0.0, 0, 0, 0, 0])
+        tot = defaultdict(lambda: [0, 0, 0, 0.0, 0, 0, 0, 0, 0, 0])
         rows = []
         for case, sources in truth.items():
             scen = refs[case][0]
@@ -93,6 +95,8 @@ for depth in sys.argv[2:]:
             t[1] += sum(1 for row in rows if row[0] == case and row[5])
             t[2] += false
             t[4] += len(rc)
+            t[8] += len(rc) - len(best_of) - false
+            t[9] += sum(row[4] for row in rows if row[0] == case and row[5])
             for row in rows:
                 if row[0] == case and row[7] is not None:
                     t[5] += 1
@@ -101,12 +105,14 @@ for depth in sys.argv[2:]:
                     t[6] += abs(row[6] - row[2]) * 100
                     t[7] += 1
         print(f"\n== depth {depth}, {method}")
-        print("scenario      sources recovered  recons false  snv_recall  |pi err| pts")
-        for scen, (n, ok, false, snv, nr, ns, err, nok) in tot.items():
+        print(
+            "scenario      sources recovered  recons false  snv_recall  |pi err| pts  extra  diffs"
+        )
+        for scen, (n, ok, false, snv, nr, ns, err, nok, extra, diffs) in tot.items():
             print(
                 f"{scen:13s} {n:4d} {ok:6d} {nr:9d} {false:5d}   "
                 f"{snv / ns if ns else float('nan'):6.2f}      "
-                f"{err / nok if nok else float('nan'):5.1f}"
+                f"{err / nok if nok else float('nan'):5.1f}       {extra:4d} {diffs:6d}"
             )
         with open(d / f"score{depth}.{method}.tsv", "w") as f:
             f.write("case\tsource\tabundance\tcovered\tdiff\trecovered\tpi\tsnv_recall\n")

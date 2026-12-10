@@ -7,7 +7,8 @@ Scenarios (one gene, or ortholog pair, per case; all in one read set per depth):
   relative  E. coli gene 0.6 + its Salmonella ortholog (75-90% aa) 0.4; the reference holds
             only the E. coli gene's MGnify ref (relative_out) or both refs (relative_in)
 Each source is its CDS with 300 nt of real genomic flank either side. Reads 2x150, insert
-N(350, 50), 0.2% substitution errors. The reference: each case's MGnify90 ref proteins (the
+N(350, 50), 0.2% substitution errors (ERRMODEL=qmol: Q bins and per-molecule
+errors, see qread). The reference: each case's MGnify90 ref proteins (the
 gene's best hit in genes_ref.tsv).
 
 usage: make_sim.py V REF_FAA OUT DEPTH...
@@ -15,6 +16,7 @@ usage: make_sim.py V REF_FAA OUT DEPTH...
 
 # ruff: noqa: SIM115
 
+import os
 import random
 import sys
 from pathlib import Path
@@ -144,7 +146,55 @@ if refs is not None:
             f.write(f">{rid}\n{refs[rid]}\n")
 
 
+def flat(r):
+    return "".join(rng.choice("ACGT".replace(b, "")) if rng.random() < ERR else b for b in r)
+
+
+# ERRMODEL=qmol: the two-part error of sequencing-error-model's pfam_snv_calling.md (sec. 10, 12).
+# e_read: each base gets a Q bin (low bins commoner late in the read, mate 2 worse), and errs at
+# that bin's rate, the median of the seven libraries' measured table (q:0+ .. q:36+), times
+# ESCALE. e_mol: EMOL per base on the fragment, before reading, so shared by both mates and by
+# PCR duplicates (a DUP share of fragments is read twice). Q is blind to e_mol. Prep damage
+# (fragmentation, end repair, oxidation, deamination) is modelled by EMOL, ENDS (e_mol times
+# ENDS within 10 nt of a fragment end) and, with OPMIX=1, its op mix: half of G changes are
+# G>T (8-oxoG), three quarters of C changes C>T (deamination), on the fragment's top strand.
+QBIN = "-:BG"  # Phred chars of Q 12, 25, 33, 38: the bins q:0+, q:20+, q:30+, q:36+
+QRATE = dict(zip(QBIN, (6.7e-2, 3.1e-3, 5.6e-4, 1.2e-4), strict=True))
+EMOL, DUP = float(os.environ.get("EMOL", 2e-4)), float(os.environ.get("DUP", 0.1))
+ENDS = float(os.environ.get("ENDS", 1))
+OPMIX = os.environ.get("OPMIX") == "1"
+drng = random.Random(11)
+
+
+def damage(frag):
+    out = list(frag)
+    for i, b in enumerate(frag):
+        r = EMOL * (ENDS if min(i, len(frag) - 1 - i) < 10 else 1)
+        if rng.random() < r:
+            out[i] = rng.choice("ACGT".replace(b, ""))
+            x = drng.random() if OPMIX else 1.0  # its own stream: OPMIX=0 keeps the reads
+            if (b == "G" and x < 0.5) or (b == "C" and x < 0.75):
+                out[i] = "T"
+    return "".join(out)
+
+
+ESCALE = float(os.environ.get("ESCALE", 1))
+START, END = (0.002, 0.02, 0.18, 0.798), (0.02, 0.08, 0.40, 0.50)
+
+
+def qread(r, mate):
+    out, qs = [], []
+    for i, b in enumerate(r):
+        x = min(1.0, (i / RL) * (1.5 if mate == 2 else 1.0))
+        w = [s + (e - s) * x for s, e in zip(START, END, strict=True)]
+        q = rng.choices(QBIN, w)[0]
+        qs.append(q)
+        out.append(rng.choice("ACGT".replace(b, "")) if rng.random() < QRATE[q] * ESCALE else b)
+    return "".join(out), "".join(qs)
+
+
 def reads(depth, path1, path2):
+    qmol = os.environ.get("ERRMODEL") == "qmol"
     q = "I" * RL
     with open(path1, "w") as f1, open(path2, "w") as f2:
         n = 0
@@ -157,18 +207,18 @@ def reads(depth, path1, path2):
                     frag = full[st : st + ins]
                     if rng.random() < 0.5:
                         frag = rc(frag)
-                    r1, r2 = frag[:RL], rc(frag)[:RL]
-                    r1, r2 = (
-                        "".join(
-                            rng.choice("ACGT".replace(b, "")) if rng.random() < ERR else b
-                            for b in r
-                        )
-                        for r in (r1, r2)
-                    )
-                    nm = f"{name}:{st}:{n}"
-                    f1.write(f"@{nm}\n{r1}\n+\n{q[: len(r1)]}\n")
-                    f2.write(f"@{nm}\n{r2}\n+\n{q[: len(r2)]}\n")
-                    n += 1
+                    if not qmol:
+                        r1, r2 = flat(frag[:RL]), flat(rc(frag)[:RL])
+                        f1.write(f"@{name}:{st}:{n}\n{r1}\n+\n{q[: len(r1)]}\n")
+                        f2.write(f"@{name}:{st}:{n}\n{r2}\n+\n{q[: len(r2)]}\n")
+                        n += 1
+                        continue
+                    frag = damage(frag)
+                    for _ in range(2 if rng.random() < DUP else 1):
+                        (r1, q1), (r2, q2) = qread(frag[:RL], 1), qread(rc(frag)[:RL], 2)
+                        f1.write(f"@{name}:{st}:{n}\n{r1}\n+\n{q1}\n")
+                        f2.write(f"@{name}:{st}:{n}\n{r2}\n+\n{q2}\n")
+                        n += 1
     return n
 
 

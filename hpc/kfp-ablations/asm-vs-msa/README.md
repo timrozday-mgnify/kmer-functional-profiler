@@ -158,6 +158,137 @@ That is the ceiling for a perfect rule.
 - **Real bins mix more.** At the 1–3× typical of these samples a family bin mostly yields
   fragments, and per-path identity needs paths of 80+ aa.
 
+## Sequencing error (`EH` in `methods.py`, `ERRMODEL=qmol` in `make_sim.py`)
+
+Added 2026-12-10, following sequencing-error-model's `docs/pfam_snv_calling.md`. Its rules
+applied here: Q indexes a **measured** per-library rate table (never `10^(-Q/10)`); error has a
+Q-indexed per-read part and a Q-blind per-molecule part shared by mates and PCR duplicates; the
+unit of evidence is the molecule; a disagreement is never settled by Q.
+
+**Reads.** Same cases and seed as above; three error sets at 20× and 50×:
+
+| set | per-read error | per-molecule error | duplicates |
+|---|---|---|---|
+| `flat` | 0.2% per base, no Q | none | none |
+| `qmol` | Q bins q:0+, q:20+, q:30+, q:36+ (low bins commoner late in the read, mate 2 worse) at the seven libraries' median measured rates (6.7e-2, 3.1e-3, 5.6e-4, 1.2e-4) | 2e-4 per base | 10% |
+| `stress` | as `qmol` × 4 | 2e-4 per base | 20% |
+| `prep` | as `qmol` (mean 1.25e-3) | 1e-3 per base, × 4 within 10 nt of a fragment end (mean about 1.2e-3, half of all error); half of G changes G>T, three quarters of C changes C>T | 20% |
+
+`prep` stands for error made before sequencing (fragmentation, end repair, oxidation,
+deamination, early PCR), which Q cannot see: the plan measured a Q-blind floor of about 2e-4 per
+base, 65–74% of all errors at Q36. (`ERRMODEL=qmol EMOL=1e-3 ENDS=4 DUP=0.2 OPMIX=1`.)
+
+`methods.py` uses the simulator's table as the "measured" one, so the handling is tested with a
+perfect error model, except where `QSCALE` (the Q table times a factor) or `EMOL` (the
+per-molecule rate it assumes, 2e-4 by default) misstate it.
+
+**Handling (`EH`, off by default; the defaults reproduce the results above byte for byte).**
+- `mol`: duplicates (same oriented 20-base ends) and mates are one molecule; it counts a k-mer
+  once (asm) or a column once, dropping columns its reads disagree on (msa).
+- `q`: asm drops k-mers holding a q:0+ base. `qt`: a solid k-mer needs one such-free occurrence.
+- `btest`: asm keeps a branch arm only when its coverage is past the Poisson tail (1e-5) of
+  the errors the branch's coverage would give at the library's mean rate plus `EMOL`; replaces
+  the 8% cut.
+- `bq`: the same test with per-base Q. Each arm's molecules are counted at the base where the
+  arms part, and its null is the branch's molecules times the arm's own mean rate there (as
+  DADA2 takes a variant's own qualities). A molecule's rate is its agreeing reads' Q rates
+  multiplied, plus `EMOL`: two reads of one molecule cannot lower the Q-blind part.
+- `test`: msa takes a column when an allele's molecules pass the Poisson tail (1e-4) of its
+  error null, replacing "3 alt reads". `emix`: the mixture uses each observation's own rate.
+
+**Results, assembly** (44 sources over all scenarios; *extra* = near copies of a matched source,
+mostly full length with one difference at 4–9% weight; strain2 / strain3 SNV recall):
+
+| set | EH | 20× recovered / false / extra | 20× recall | 50× recovered / false / extra | 50× recall |
+|---|---|---|---|---|---|
+| flat | none | 28 / 11 / 9 | 0.85 / 0.64 | 31 / 7 / 4 | 0.97 / 0.73 |
+| qmol | none | 30 / 8 / 10 | 0.90 / 0.63 | 30 / 11 / 10 | 0.96 / 0.68 |
+| qmol | mol | 30 / 7 / 8 | 0.86 / 0.61 | 30 / 11 / 9 | 0.96 / 0.68 |
+| qmol | q | 26 / 7 / 9 | 0.58 / 0.44 | 30 / 6 / 7 | 0.96 / 0.65 |
+| qmol | qt | 28 / 4 / 7 | 0.87 / 0.54 | 30 / 11 / 9 | 0.96 / 0.70 |
+| qmol | btest | 30 / 5 / 5 | 0.87 / 0.60 | 29 / 13 / 5 | 0.96 / 0.62 |
+| stress | none | 26 / 12 / 24 | 0.74 / 0.63 | 30 / 9 / 12 | 0.97 / 0.72 |
+| stress | mol | 26 / 11 / 23 | 0.80 / 0.59 | 31 / 9 / 15 | 0.97 / 0.72 |
+| stress | q | 21 / 16 / 16 | 0.50 / 0.47 | 30 / 9 / 5 | 0.97 / 0.75 |
+| stress | qt | 24 / 15 / 20 | 0.66 / 0.59 | 30 / 7 / 8 | 0.97 / 0.75 |
+| stress | btest | 26 / 9 / 15 | 0.74 / 0.62 | 30 / 10 / 11 | 0.97 / 0.68 |
+| qmol | bq | 30 / 5 / 8 | 0.89 / 0.60 | 29 / 11 / 7 | 0.96 / 0.62 |
+| qmol | bq, Q table × 0.33 | 30 / 7 / 8 | 0.89 / 0.60 | 29 / 9 / 9 | 0.96 / 0.52 |
+| qmol | bq, Q table × 3 | 30 / 6 / 1 | 0.85 / 0.54 | 30 / 6 / 8 | 0.96 / 0.68 |
+| stress | bq | 26 / 12 / 14 | 0.74 / 0.67 | 31 / 8 / 7 | 0.97 / 0.82 |
+| stress | mol, bq | 25 / 13 / 14 | 0.75 / 0.67 | 31 / 7 / 5 | 0.97 / 0.78 |
+| stress | bq, Q table × 0.33 | 26 / 12 / 15 | 0.74 / 0.67 | 31 / 9 / 11 | 0.97 / 0.79 |
+| stress | bq, Q table × 3 | 24 / 14 / 9 | 0.72 / 0.59 | 31 / 7 / 4 | 0.97 / 0.82 |
+
+**Results, assembly with prep error** (clonal extra = extra haplotypes of the 4 clonal genes,
+which have no variants, so every one is error):
+
+| EH | assumed `EMOL` | 20× recovered / false / extra | clonal extra | 20× recall | 50× recovered / false / extra | clonal extra | 50× recall |
+|---|---|---|---|---|---|---|---|
+| none | – | 25 / 22 / 43 | 10 | 0.65 / 0.47 | 28 / 8 / 18 | 3 | 0.97 / 0.54 |
+| bq | 0 (Q is all) | 26 / 19 / 43 | 12 | 0.70 / 0.53 | 28 / 8 / 23 | 4 | 0.96 / 0.43 |
+| bq | 2e-4 (too low) | 25 / 20 / 42 | 13 | 0.65 / 0.51 | 28 / 11 / 17 | 4 | 0.96 / 0.50 |
+| bq | 1.2e-3 (right) | 24 / 12 / 15 | 0 | 0.58 / 0.45 | 29 / 11 / 7 | 1 | 0.96 / 0.62 |
+| btest | 1.2e-3 | 25 / 13 / 10 | 0 | 0.60 / 0.43 | 30 / 13 / 4 | 0 | 0.97 / 0.68 |
+| mol, bq | 2e-4 | 25 / 13 / 8 | 0 | 0.58 / 0.48 | 29 / 10 / 3 | 0 | 0.97 / 0.63 |
+| mol, bq | 1.2e-3 | 25 / 12 / 9 | 0 | 0.48 / 0.53 | 29 / 11 / 4 | 0 | 0.97 / 0.62 |
+
+**Results, pileup:** recovered 21–23 of 44 (`flat`, `qmol`) and 17–21 (`stress`) in every arm;
+`mol`, `test` and `emix` move false and extra by 0–3, inside the route's read-order spread. On
+`prep`, `mol,test,emix` takes false from 15 to 11 at 20× and strain3 recall from 0.57 to 0.69 at
+50×, with the same result whether it assumes `EMOL` 2e-4 or 1.2e-3.
+
+**Reading.**
+- **At measured error rates, error is not what limits either route.** `qmol` scores like
+  `flat` (whose 0.2% is already about twice its mean rate). The limits stay strain3's chimeras
+  (phasing) and the pileup route's reference. This matches the plan's caveat: at 2–8e-4 per
+  base, error matters for variants under about 5%, or at depth.
+- **What error does to assembly is split off one-error copies** of a real haplotype. An error
+  seen in 2 reads passes the solid threshold, and at 20× (about 16 k-mer coverage) 2 is above
+  the 8% branch cut, so the EM gives the copy a few percent. Some extras in the strain cases
+  are A/B chimeras rather than errors; the clonal cases (the error-only control) have 0–2.
+- **Counting molecules changed nothing measurable.** Per-molecule errors are seen by 2
+  molecules at most here, which the branch cut already removes at these depths. It stays the
+  right unit (the plan's §6.4); it would show at lower depth or higher duplication.
+- **Q filtering trades coverage for errors.** `q` loses every k-mer over a low-Q base, which at 20×
+  costs recall (0.74→0.50 on `stress`). `qt` keeps coverage and helps at 50× only. Errors at high-Q
+  bases recur as well, so Q alone cannot remove the copies.
+- **The abundance test (`btest`) is the useful change:** it halves the extra haplotypes at 20×
+  with no loss of recovered sources (10→5 on `qmol`, 24→15 on `stress`). At 50× on `qmol` it
+  costs 2 more false and strain3 recall (0.68→0.62). At `stress` a variant seen by 2 molecules
+  cannot be told from error at all; the test says so instead of guessing.
+- **Per-base Q (`bq`) helps where per-read error dominates.** On `stress` at 50× it takes extras
+  from 11 (mean rate) to 7 and strain3 recall from 0.68 to 0.82. Elsewhere it matches `btest`.
+- **Prep error is where it goes wrong, and Q cannot help.** With half the error made before
+  sequencing, assembly makes 43 extra haplotypes at 20×, 10 of them on clonal genes. A test that
+  trusts Q (assumed `EMOL` 0 or 2e-4) removes none of them: the copies' bases are high-Q, as a
+  damaged molecule is read cleanly. With the right `EMOL`, `bq` takes them to 15 (clonal 0).
+- **Counting molecules matters under prep error.** Duplicates are what make a damaged
+  molecule look like two observations. `mol,bq` gets to 8 extras even with `EMOL` too low,
+  because collapsing duplicates removes the repeat that the floor would otherwise have to
+  explain. With prep error both are needed: molecules, and a Q-blind floor in the null.
+- **Erring high on the error model is the safer mistake.** The Q table × 0.33 (overconfident)
+  gives back part of the gain (`stress` 50×: 7→11 extras); × 3 removes more extras (`qmol`
+  20×: 8→1) for some recall at 20× (strain3 0.60→0.54). `EMOL` too low on `prep` loses all
+  of it unless duplicates are collapsed.
+- **The cost is minor-strain variants at low depth.** At 20× strain2's B (30%, about 6
+  molecules per site) loses recall (0.65→0.48–0.60 on `prep`): with a per-base floor of 1.2e-3,
+  a variant seen in 1–2 molecules is not distinguishable from damage, and the test says so.
+- **Pileup:** the plan's binomial column screen (`test`) is a speed-up (fewer columns for the
+  expensive callers); on `flat`, `qmol` and `stress` it neither helps nor hurts accuracy.
+
+**Suggested shape for error handling in assembly:** `mol,bq`, with `EMOL` estimated per library
+(the plan's §5.5: mismatches both mates of an overlapping pair carry), and the Q table from the
+stop anchor. Where `EMOL` is unknown, collapse molecules and err high.
+
+**Not done.**
+- `bq` uses one `EMOL` per library. The prep signatures (fragment-end position, G>T / C>T,
+  read orientation) could set it per base, as the plan's `e_mol(op, context, fragment position,
+  orientation)`; `prep` simulates them but nothing here uses them.
+- The effect-spectrum precision estimate (nonsense calls scaled by opportunity, the plan's §3)
+  needs translated calls and opportunity counts; the strains here carry no nonsense, so it could
+  be scored.
+
 ## Reading
 
 **Where assembly wins:**
@@ -197,4 +328,7 @@ kfp-pileup call DIR/ref DIR/call<d> DIR/d<d>.r1.tsv DIR/d<d>.r2.tsv --reads DIR/
 python methods.py DIR <d>                    # K=21 for k = 21
 python score.py DIR 8 20 50
 python exclude.py <d> [CUT]                  # in DIR; CUT defaults to 90
+# sequencing error: ERRMODEL=qmol [ESCALE=4 DUP=0.2] make_sim.py ... 20 50 into a new DIR,
+# DIAMOND and call as above, then EH=mol,bq,... [EMOL=..] [QSCALE=..] methods.py DIR <d>
+# prep error: ERRMODEL=qmol EMOL=1e-3 ENDS=4 DUP=0.2 OPMIX=1 make_sim.py ... 20 50
 ```
