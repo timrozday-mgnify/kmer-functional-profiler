@@ -1,0 +1,33 @@
+# kfp-pileup (the kfp Python package with its Rust extension), molpile, minimap2 and GNU time: the raw-reads
+# pipeline's PFAM_PILEUP (kfp-pileup call on kap map's lines) and PFAM_MOLPILE (minimap2, then molpile). Built from
+# the committed tree (the repo root holds many GB of results, so the context is git's archive):
+#
+#   git archive --format=tar HEAD Cargo.toml Cargo.lock pyproject.toml uv.lock README.md crates python |
+#       docker build --platform linux/amd64 -t kfp-pileup -f crates/py/Dockerfile.pileup -
+#   docker save kfp-pileup:latest -o kfp-pileup.tar
+#   singularity build kfp-pileup.sif docker-archive://kfp-pileup.tar      # on the HPC
+#
+# x86-64-v3 (AVX2), as the lookup image. Python 3.11 in both stages: the extension is built for the interpreter it
+# runs under. The Python dependencies are uv.lock's.
+FROM rust:1.92-slim-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-dev python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock pyproject.toml uv.lock README.md ./
+COPY crates crates
+COPY python python
+ENV RUSTFLAGS="-C target-cpu=x86-64-v3"
+RUN python3 -m venv /opt/b && /opt/b/bin/pip install --no-cache-dir "maturin>=1.15,<2" uv \
+    && /opt/b/bin/maturin build --release --interpreter python3 --out /wheels \
+    && /opt/b/bin/uv export --frozen --no-dev --no-default-groups --no-emit-project --no-hashes -o /wheels/requirements.txt \
+    && cargo build --release -p kmer-functional-profiler-core --bin molpile
+
+FROM python:3.11-slim-bookworm
+# procps gives Nextflow its ps
+RUN apt-get update && apt-get install -y --no-install-recommends minimap2 time procps \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /wheels /wheels
+RUN pip install --no-cache-dir -r /wheels/requirements.txt /wheels/*.whl && rm -rf /wheels
+COPY --from=build /src/target/release/molpile /usr/local/bin/molpile
+ENV PYTHONDONTWRITEBYTECODE=1
+RUN kfp-pileup --help > /dev/null && molpile 2>&1 | grep -q usage
