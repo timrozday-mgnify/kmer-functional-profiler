@@ -10,13 +10,18 @@ asmtime ASMTIME_TSV: methods.py's per-component assembly seconds, by component p
         1k-10k, 10k-100k, >= 100k): components, pairs, seconds, the slowest; then the 10
         slowest components.
 times   RESULTS: every RESULTS/<run>/<step>.time.txt (GNU time -v) as run, step, wall s, CPU s,
-        peak RSS MB.
+        peak RSS MB (a report still being written by another run's job is skipped).
+ambig   SAM TARGETS_TSV: reads mapped (with secondaries) to the sample's targets and every other
+        target the full run has, as competitors: reads whose primary is a competitor (they had
+        another home), and per read the primary's AS against the best AS on another target (tie,
+        within one sr mismatch (10), more, none), split by whether the primary is a sample target.
 """
 
 # ruff: noqa: SIM115
 
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 
@@ -134,6 +139,8 @@ def times(results):
         for line in open(f):
             k, _, x = line.strip().rpartition(": ")
             v[k] = x
+        if "Elapsed (wall clock) time (h:mm:ss or m:ss)" not in v:
+            continue
         h, m, s = (["0", "0"] + v["Elapsed (wall clock) time (h:mm:ss or m:ss)"].split(":"))[-3:]
         wall = int(h) * 3600 + int(m) * 60 + float(s)
         cpu = float(v["User time (seconds)"]) + float(v["System time (seconds)"])
@@ -143,10 +150,43 @@ def times(results):
         )
 
 
+KINDS = ("tie", "within10", "more", "none")
+
+
+def ambig(sam, targets):
+    own = {line.split("\t", 1)[0] for line in list(open(targets))[1:]}
+    prim, other = {}, {}  # (read, mate) -> (target, AS); best AS on each other target
+    for line in open(sam):
+        if line[0] == "@":
+            continue
+        f = line.split("\t", 11)
+        flag = int(f[1])
+        if flag & 0x804 or f[2] == "*":
+            continue
+        k = (f[0], 2 if flag & 0x80 else 1)
+        a = next((int(x[5:]) for x in f[11].split("\t") if x.startswith("AS:i:")), 0)
+        if flag & 0x100:
+            other.setdefault(k, []).append((f[2], a))
+        else:
+            prim[k] = (f[2], a)
+    n = Counter()
+    for k, (t, a) in prim.items():
+        b = max((x for u, x in other.get(k, ()) if u != t), default=None)
+        d = "none" if b is None else "tie" if b >= a else "within10" if a - b <= 10 else "more"
+        n[(t in own, d)] += 1
+    tot = sum(n.values())
+    print("primary\treads\tshare\ttie\twithin10\tmore\tnone")
+    for side, name in ((True, "sample target"), (False, "competitor")):
+        r = sum(v for (o, _), v in n.items() if o == side)
+        shares = "\t".join(f"{n[(side, d)] / max(r, 1):.4f}" for d in KINDS)
+        print(f"{name}\t{r}\t{r / max(tot, 1):.4f}\t{shares}")
+
+
 if __name__ == "__main__":
     {
         "parity": lambda: parity(*sys.argv[2:4]),
         "frac": lambda: frac(sys.argv[2], sys.argv[3:]),
         "times": lambda: times(sys.argv[2]),
         "asmtime": lambda: asmtime(sys.argv[2]),
+        "ambig": lambda: ambig(*sys.argv[2:4]),
     }[sys.argv[1]]()

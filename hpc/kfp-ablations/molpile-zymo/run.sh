@@ -7,7 +7,7 @@
 #SBATCH --mem=64G
 #SBATCH --export=ALL
 # molpile (crates/core/src/bin/molpile.rs: ../asm-vs-msa/methods.py's msa route, molecules to P(real), in Rust) on
-# the Zymo runs, in three parts:
+# the Zymo runs, in five parts:
 #   parity  error-model-zymo's 200 targets (its call0 consensus and reads), molpile on one thread under ARMS (the
 #           methods.py arms they match: base = mol,bq,test,emix,model,post), tallied as error-model-zymo tallies
 #           methods.py, and per site against methods.py's P(real) where error-model-zymo ran that arm
@@ -17,10 +17,14 @@
 #           and P >= 0.5 calls against the all-targets fit, and the seconds of each pass
 #   asm     methods.py's local assemblies (ROUTES=asm, EH=mol) on the full pick, one thread, timed per component (the
 #           deep targets' cost, which the 200-target sample under-weights)
+#   compete error-model-zymo's 200 targets and reads again, mapped (as pairs, secondaries kept) to their own consensus
+#           plus every other target the full run called, so a relative's read can go to its own gene; molpile under
+#           CARMS, tallied on the 200 (compete+<arm>, beside molpile+<arm>), and compete.txt (compare.py ambig): reads
+#           that left for a competitor, and how close each read's best other target is. Needs the full part's call.
 # Each step under /usr/bin/time -v.
 #   RUN=ERR2984773 sbatch run.sh
 #   for r in ERR2984773 SRR12324253 SRR12829160 ERR2935805 SRR23926920 SRR32629731; do RUN=$r sbatch -J kfp-molpile-$r run.sh; done
-#   ARMS='base div polish polish,link'  FRACS='0.01 0.03 0.1 0.3'  PARTS='parity full frac asm'
+#   ARMS='base div polish polish,link'  FRACS='0.01 0.03 0.1 0.3'  PARTS='parity full frac asm compete'  CARMS='base polish,link'
 # Needs ../images/kfp-molpile.tar (crates/core/Dockerfile.molpile), error-model-zymo run for RUN (its work/, and
 # its genes.r{1,2}.tsv or zymo-snv's), ../lookup-map/results/<RUN>/reads_{1,2}.fastq.gz and
 # ../lookup-truth/results/genes/<b>.faa. A step whose output exists is not rerun; remove it to rerun.
@@ -32,6 +36,7 @@
 #   <RUN>/parity.txt   per arm, molpile against methods.py: sites, P >= 0.5 and test agreement, the two models
 #   <RUN>/frac.txt     per fraction: model targets, seconds, e_mol and worst e_read ratio to the full fit, calls
 #   <RUN>/asm.txt      assembly seconds by component size (pairs), and the slowest components
+#   <RUN>/compete.txt  reads whose primary is a competitor; per read, its primary AS against its best other target's
 source ../common.sh
 : "${RUN:?a Zymo run, e.g. ERR2984773}"
 case $RUN in
@@ -53,16 +58,19 @@ timed() {
     local s=$1 && shift
     mp /usr/bin/time -v -o "$out/$s.time.txt" "$@"
 }
-# CONS R1 R2 SAM: the reads mapped (minimap2 -ax sr), records sorted by target (molpile reads a target at a time)
+# CONS R1 R2 SAM STEP [OPTS]: the reads mapped (minimap2 -ax sr OPTS), records sorted by target (molpile reads a
+# target at a time)
 mapsort() {
-    timed "$5.map" minimap2 -ax sr -t "$t" "$1" "$2" "$3" -o "$4.unsorted"
+    # shellcheck disable=SC2086
+    timed "$5.map" minimap2 -ax sr ${6:-} -t "$t" "$1" "$2" "$3" -o "$4.unsorted"
     mp awk '!/^@/{exit} {print}' "$4.unsorted" > "$4.tmp"
     timed "$5.sort" bash -c "grep -v '^@' '$4.unsorted' | LC_ALL=C sort -s -t\$'\t' -k3,3 -S 40% --parallel=$t -T '$tmp' >> '$4.tmp'"
     mv "$4.tmp" "$4" && rm "$4.unsorted"
 }
 flags() { case $1 in base) ;; div) echo --div 0.03 ;; polish) echo --polish ;; polish,link) echo --polish --link ;; esac; }
 methods_arm() { case $1 in base) echo mol+bq+test+emix+model+post ;; *) echo "mol+bq+test+emix+model+post+${1//,/+}" ;; esac; }
-parts=${PARTS:-parity full frac asm}
+parts=${PARTS:-parity full frac asm compete}
+fw=$out/full
 
 if [[ $parts == *parity* ]]; then
     w=$emz/work
@@ -123,6 +131,29 @@ if [[ $parts == *frac* ]]; then
         timed "frac.$f" molpile "$fw/call0/consensus.fna" "$fw/all.sam" "$fw/f$f" --threads "$t" --polish --link --frac "$f"
     done
     $PY "$here/compare.py" frac "$fw/out0" $(for f in ${FRACS:-0.01 0.03 0.1 0.3}; do echo "$fw/f$f"; done) > "$out/frac.txt"
+fi
+
+if [[ $parts == *compete* ]]; then
+    w=$emz/work cw=$out/compete && mkdir -p "$cw"
+    [[ -s $fw/call0/consensus.fna ]] || { echo "compete needs the full part's call ($fw/call0)" >&2; exit 1; }
+    if [[ ! -s $cw/refs.fna ]]; then
+        # the 200 keep error-model-zymo's consensus; every other full-run target is a competitor
+        awk 'NR==FNR{if(FNR>1)own[">"$1]=1; next} /^>/{keep=!($1 in own)} keep' "$w/targets.tsv" \
+            "$fw/call0/consensus.fna" > "$cw/others.fna"
+        cat "$w/call0/consensus.fna" "$cw/others.fna" > "$cw/refs.fna.tmp" && mv "$cw/refs.fna.tmp" "$cw/refs.fna"
+    fi
+    [[ -s $cw/all.sam ]] || mapsort "$cw/refs.fna" "$w/d0_1.fq" "$w/d0_2.fq" "$cw/all.sam" compete "--secondary=yes -N 5"
+    [[ -s $out/compete.txt ]] || $PY "$here/compare.py" ambig "$cw/all.sam" "$w/targets.tsv" > "$out/compete.txt"
+    for arm in ${CARMS:-base polish,link}; do
+        d=$out/compete+${arm//,/+}
+        if [[ ! -s $d/out0.snv.tsv ]]; then
+            echo "$(date +%T) $RUN compete $arm" >&2
+            mkdir -p "$d"
+            # shellcheck disable=SC2046
+            timed "compete.${arm//,/+}" molpile "$cw/refs.fna" "$cw/all.sam" "$d/out0" --threads "$t" $(flags "$arm")
+        fi
+        $PY ../error-model-zymo/tally.py "$w/targets.tsv" "$d" "$RUN" "compete+${arm//,/+}" "$b"
+    done
 fi
 
 # the full run tallied (after asm, whose haplotypes it counts too)
