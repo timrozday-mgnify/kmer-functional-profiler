@@ -426,6 +426,79 @@ expected count, by depth bin.
 - The effect-spectrum precision estimate (nonsense calls scaled by opportunity, the plan's §3).
   It needs translated calls and opportunity counts; the strains here carry no nonsense.
 
+## Real reads (error-model-zymo, 2026-12-11)
+
+`../error-model-zymo` ran both routes on six Zymo runs against the mock's own proteins.
+
+**Raw count.** Counted as `asm_extra` (every path of a component after the first), assembly
+made about 2,100–2,500 extras over the 1,107 one-strain targets, against 360–580 for the MSA
+route. No `EH` arm moved it much: 2,536 with none, about 2,125 with `mol` and up.
+
+**What the extras are.** `asmcls.py` maps each path to the mock's genomes. Four STD runs, arm
+`mol,bq,test,emix,model,post`, 1,585 extras:
+
+| extra path is | n | share |
+| --- | --- | --- |
+| exact copy of another locus (another species' homolog 192, a neighbour within 5 kb 128, a paralog 67, …) | 536 | 34% |
+| a real path with a short foreign end, or a mosaic of loci ("chimera") | 469 | 30% |
+| an exact piece of the target's own gene, beside the main path | 244 | 15% |
+| further from any locus | 169 | 11% |
+| 1–3 differences from its locus (an error copy) | 113 | 7% |
+| no hit (most in SRR12829160) | 54 | 3% |
+
+**Most extras are real sequence that is counted wrongly.** Only 7% are error copies, which is
+why the error arms barely moved the count. The other loci and the fragments are real sequence,
+so the fix there is counting, not assembly:
+- give each path to its best protein (DIAMOND blastx against the reference proteins);
+- count a path as a target's haplotype only if it overlaps the target's main path.
+
+Counted that way:
+- 379 extras remain (`asm_hap` in tally.py); the MSA route has 429 over all six runs;
+- 926 paths go to the protein they belong to (`asm_reassigned`);
+- 220 are fragments.
+
+**The rest are mostly chimeras, from two sources:**
+- **Multi-copy families.** The 148 targets with ≥ 2 genomic copies (≥ 90% over ≥ 80%)
+  carry 215 of the 455 chimeras: 1.5 per target, against 0.37 on single-copy ones. An example
+  is a roughly 1 kb B. subtilis family of 10+ copies, 3–25 differences apart, which yields 8
+  mosaic paths at pi 0.09–0.15.
+- **Short foreign ends.** Most single-copy "chimeras" match one locus exactly except
+  for 12–60 bases at one end (median 23). Those ends come from nearby:
+  - on the opposite strand, 196 (fold-backs at hairpins);
+  - on the same strand, 189.
+
+  These are junctions that a deep library repeats, so they become solid k-mers. `clean()` drops
+  dead-end tips under 2K only below 0.2 of their neighbour's coverage, and these tips are above
+  that. They concentrate at ≥ 50× (232 of 526).
+
+**`EH` rules tried:**
+
+| flag | rule | gene simulation (`asm/`) | genome simulation | real reads |
+| --- | --- | --- | --- | --- |
+| `tips` | a dead-end unitig under 2K goes, whatever its coverage, where a sibling arm continues and its part of the graph keeps another dead end | 8×: strain2 recovered 3 → 5, false 10 → 6, strain3 false 9 → 8; 20× and 50× unchanged | unchanged | offline estimate: 284 of 1,585 extras are another path plus a short end, incl. 219 of the 526 chimeras |
+| `uniq` | after the EM, drop the lowest-pi path no pair is compatible with alone, then rerun the EM | strain3 false 8 → 5 at 20×, but recovered 9 → 6 at 50× (the 10% strain has no pair of its own) | unchanged | not run |
+| (removed) | end a path where no pair links it to a branch's arms (phase blocks) | worse: strain2 recovered 9 → 7 at 20×, strain3 unchanged | unchanged | not run |
+
+The guard in `tips` matters. Without it, a region whose ends hang off a cycle loses both ends
+and yields no path (strain2 case 8 at 20×).
+
+**Genome-context simulation.**
+- **Set-up:** `gsim.py` and `truth.py`. Listeria 40×, B. subtilis 15×, S. aureus 6×,
+  E. faecalis 2.5×; 0.2% substitutions, insert N(350, 50). DIAMOND against their proteins, then
+  pick.py with 25 targets per bin.
+- **What it shows:** it reproduces the attribution problem (reassigned paths and fragments) but
+  none of the chimeras, because none of its targets were multi-copy and it has no library
+  junctions.
+- **Result:** with every flag, 72 of 125 targets come back whole. It is a regression check, not a
+  model of the real failures.
+
+**Still open:**
+- **The real-read test.** Run `tips` and `tips,uniq` on Codon (`../error-model-zymo` run.sh,
+  ARMS in its header).
+- **Multi-copy components.** Flag them rather than call haplotypes: many paths at
+  near-even pi, mosaics of each other.
+- **Recall.** 50–60 components per run have no path that DIAMOND puts on the target.
+
 ## Reading
 
 **Where assembly wins:**
@@ -468,6 +541,10 @@ python exclude.py <d> [CUT]                  # in DIR; CUT defaults to 90
 # sequencing error: ERRMODEL=qmol [ESCALE=4 DUP=0.2] make_sim.py ... 20 50 into a new DIR,
 # DIAMOND and call as above, then EH=mol,bq,... [EMOL=..] [QSCALE=..] methods.py DIR <d>
 # prep error: ERRMODEL=qmol EMOL=1e-3 ENDS=4 DUP=0.2 OPMIX=1 make_sim.py ... 20 50 (8 12 for preplo)
+# real-read paths against the genomes: asmcls.py RUN_DIR ARM GENOMES.fna OUT.tsv (error-model-zymo's results/<RUN>)
+# genome context: gsim.py g SEED GENOME.fna:DEPTH ...; DIAMOND per mate as above; ../error-model-zymo/pick.py
+#   genes.r1.tsv genes.r2.tsv g_1.fq.gz g_2.fq.gz PROTEINS.faa work 25 1; truth.py work ZYMO_DIR;
+#   (cd work && EH=tips ROUTES=asm python ../methods.py . 0); asmcls.py . <arm> GENOMES.fna OUT.tsv
 # estimated model: EH=...,model[,sig] methods.py DIR <d> writes DIR/err<d>.json; EMODEL=that.json reuses it
 # per-SNV P(real): EH=mol,model,post methods.py DIR <d>, then snv_score.py DIR [-t] <d>
 ```

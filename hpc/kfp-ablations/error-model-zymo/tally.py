@@ -5,7 +5,8 @@ proteins an extra haplotype or a called SNV is false everywhere but D6331's "eco
 P >= 0.5 calls are split by what makes them: a high alt frequency (the consensus is wrong there),
 divergent molecules (reads of another gene: a paralog, a relative), or neither (error-like).
 Writes, in ARM_DIR:
-  summary.tsv  run arm bin group targets asm_components asm_extra msa_extra columns p50 p90 test
+  summary.tsv  run arm bin group targets asm_components asm_extra asm_hap asm_reassigned
+               asm_fragment (attribute(), with out0.asm.p2g.tsv) msa_extra columns p50 p90 test
                min3 expected_false_p50 (sum of 1 - P over the P >= 0.5 calls) p50_af50 (alt in at
                least half the molecules) p50_div (alt molecules more than DIVMAX from the consensus)
                p50_rest; with EH polish or link (out0.link.tsv): mol (molecules), other_mol (those
@@ -32,6 +33,9 @@ COLS = [
     "targets",
     "asm_components",
     "asm_extra",
+    "asm_hap",
+    "asm_reassigned",
+    "asm_fragment",
     "msa_extra",
     "columns",
     "p50",
@@ -48,6 +52,34 @@ COLS = [
     "polished",
 ]
 ORDER = ("<3", "3-8", "8-20", "20-50", ">=50", "?")
+
+
+def attribute(arm_dir, acc, key, same=95.0, overlap=30):
+    """The asm paths by their best protein (out0.asm.p2g.tsv, DIAMOND blastx): one of the
+    component's targets (its haplotype if it overlaps the target's main path, the highest pi, by
+    >= overlap aa; else a fragment), another protein at >= same% (asm_reassigned: another gene's
+    reads), or neither. asm_hap is what asm_extra would be if each path went to the protein it
+    belongs to."""
+    best = {}
+    for line in open(arm_dir / "out0.asm.p2g.tsv"):
+        q, z, pid, _, _, _, ss, se, bits = line.split("\t")
+        if q not in best or float(bits) > best[q][3]:
+            best[q] = (z, float(pid), (int(ss), int(se)), float(bits))
+    mine = defaultdict(list)  # (component, target) -> [(pi, span)]
+    for i, line in enumerate(open(arm_dir / "out0.asm.tsv")):
+        c, ts, _, pi, _ = line.split("\t", 4)
+        b = best.get(str(i))
+        if b is None:
+            continue
+        if b[0] in ts.split(","):
+            mine[(c, b[0])].append((float(pi), b[2]))
+        elif b[1] >= same:
+            acc[key(ts.split(","))]["asm_reassigned"] += 1
+    for (_, t), hs in mine.items():
+        hs.sort(reverse=True)
+        (s0, e0), a = hs[0][1], acc[key([t])]
+        for _, (s, e) in hs[1:]:
+            a["asm_hap" if min(e, e0) - max(s, s0) >= overlap else "asm_fragment"] += 1
 
 
 def main():
@@ -74,6 +106,8 @@ def main():
         k = key(ts.split(","))
         acc[k]["asm_components"] += 1
         acc[k]["asm_extra"] += n - 1
+    if (arm_dir / "out0.asm.p2g.tsv").exists():
+        attribute(arm_dir, acc, key)
     haps = defaultdict(int)
     for line in open(arm_dir / "out0.msa.tsv"):
         haps[line.split("\t", 1)[0]] += 1

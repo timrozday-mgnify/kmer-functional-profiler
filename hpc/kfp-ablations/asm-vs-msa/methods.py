@@ -54,6 +54,13 @@ misestimated error model); the reads keep theirs.
         target's, and leaves their molecules out of the SNVs; estimate leaves them out too.
         DIR/out<DEPTH>.link.tsv lists, per target, molecules, the other haplotypes', columns
         they differ at, the columns polish changed, and the other haplotypes
+  tips  asm: a dead-end unitig under 2K goes whatever its coverage where a sibling arm goes on
+        further (by default only under 0.2 of its neighbour's coverage): a junction a deep library
+        repeats, such as a fold-back at a hairpin, is not a haplotype; both arms of a real SNV near
+        a region's end are dead ends, and stay
+  uniq  asm: after the EM, a path with no pair compatible with it alone among the kept paths
+        goes (lowest pi first, then the EM again), until each kept path has one (parsimony:
+        joins of two loci, or of two strains' arms, that no pair shows)
   sig   e_mol per change and fragment position (within ENDW of a fragment end or not), in the
         frame of the strand mate 1 read (the damaged strand), instead of one rate for all
 
@@ -372,12 +379,41 @@ def clean(kmers, ebar=None, pairs=None):
                             else cov[v] < REL * top
                         )
                     }
-        # short dead-end tips of low coverage
+        # short dead-end tips of low coverage; with EH tips, of any coverage where a sibling arm
+        # goes on further (a junction a high-depth library repeats: a fold-back at a hairpin), while
+        # the tip's part of the graph keeps another dead end that way (a region's ends hanging off
+        # a cycle are tips too, and without them the beam has nowhere to start or end)
+        part = list(range(len(tigs)))
+
+        def root(x, part=part):
+            while part[x] != x:
+                part[x] = part[part[x]]
+                x = part[x]
+            return x
+
+        for u in range(len(tigs)):
+            for v in out[u]:
+                part[root(u)] = root(v)
+        ends = Counter((root(u), not out[u]) for u in range(len(tigs)) if not out[u] or not inn[u])
         for u in range(len(tigs)):
             if (not out[u] or not inn[u]) and len(tigs[u]) < 2 * K:
                 nb = out[u] | inn[u]
-                if nb and cov[u] < 0.2 * max(cov[v] for v in nb):
+                if not nb:
+                    continue
+                fwd = not out[u]  # a dead end going forward: its siblings are its parents' out-arms
+                if cov[u] < 0.2 * max(cov[v] for v in nb):
                     drop.add(u)
+                elif (
+                    "tips" in EH
+                    and ends[(root(u), fwd)] > 1
+                    and any(
+                        out[w] if fwd else inn[w]
+                        for v in nb
+                        for w in (out[v] if fwd else inn[v]) - {u}
+                    )
+                ):
+                    drop.add(u)
+                    ends[(root(u), fwd)] -= 1
         if not drop:
             return tigs, out, inn, cov, where
         for u in drop:
@@ -495,21 +531,35 @@ def assemble(pairs):
         c = [j for j, ps in enumerate(psets) if s and s <= ps]
         if c:
             comp.append(c)
-    pi = [1 / len(done)] * len(done)
-    for _ in range(3):
-        for _ in range(200):
-            new = [0.0] * len(done)
-            for c in comp:
-                z = sum(pi[j] for j in c)
-                if z == 0:
-                    continue
-                for j in c:
-                    new[j] += pi[j] / z
-            tot = sum(new) or 1
-            pi = [x / tot for x in new]
-        pi = [x if x >= MIN_PI else 0.0 for x in pi]
-        tot = sum(pi) or 1
-        pi = [x / tot for x in pi]
+
+    def em(pi):  # a path at 0 stays at 0
+        for _ in range(3):
+            for _ in range(200):
+                new = [0.0] * len(done)
+                for c in comp:
+                    z = sum(pi[j] for j in c)
+                    if z == 0:
+                        continue
+                    for j in c:
+                        new[j] += pi[j] / z
+                tot = sum(new) or 1
+                pi = [x / tot for x in new]
+            pi = [x if x >= MIN_PI else 0.0 for x in pi]
+            tot = sum(pi) or 1
+            pi = [x / tot for x in pi]
+        return pi
+
+    pi = em([1 / len(done)] * len(done))
+    while "uniq" in EH:
+        # parsimony: a path no pair is compatible with alone among the kept paths (each pair it
+        # explains, another explains too: a join of two loci's paths across a repeat no pair
+        # spans) goes, lowest pi first, and the EM reruns
+        own = Counter(live[0] for c in comp if len(live := [j for j in c if pi[j] > 0]) == 1)
+        idle = [j for j in range(len(done)) if pi[j] > 0 and not own[j]]
+        if sum(x > 0 for x in pi) < 2 or not idle:
+            break
+        pi[min(idle, key=lambda j: pi[j])] = 0.0
+        pi = em(pi)
     out_haps = []
     for j, p in enumerate(done):
         if pi[j] > 0:

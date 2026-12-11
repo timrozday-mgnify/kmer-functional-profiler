@@ -14,11 +14,15 @@
 #      (every read base against its column's majority, per Q char): model.tsv, e_read + e_mol against against_majority
 #   2. false calls by depth: P(real) >= 0.5 and >= 0.9, the Poisson test, >= 3 molecules; and whether the P >= 0.5
 #      calls' expected false (sum of 1 - P) matches them (summary.tsv, group one-strain)
-#   3. extra haplotypes per route and arm (asm_extra, msa_extra), the error copies of a one-strain gene
+#   3. extra haplotypes per route and arm (asm_extra, msa_extra), the error copies of a one-strain gene; for asm also
+#      asm_hap, its paths that DIAMOND puts on the target and that overlap its main path (asm_extra counts every
+#      path of a component: other genes' and fragments too), asm_reassigned and asm_fragment
 #   RUN=ERR2984773 sbatch run.sh
 #   for r in ERR2984773 SRR12324253 SRR12829160 ERR2935805 SRR23926920 SRR32629731; do RUN=$r sbatch -J kfp-error-model-$r run.sh; done
 #   PER=40  SEED=1  DIVMAX=0.03
 #   ARMS='none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,post,div mol,bq,test,emix,model,post,polish mol,bq,test,emix,model,post,polish,link'
+#   the asm route's tip and parsimony rules (../asm-vs-msa README, "Real reads"), into the same results/:
+#   ARMS='mol,bq,test,emix,model,post mol,bq,test,emix,model,post,tips mol,bq,test,emix,model,post,tips,uniq'
 #   An arm whose results/<RUN>/<arm>/out0.msa.tsv exists is only re-tallied; remove that directory to rerun it.
 #   BUNDLE=std|d6331   only for a run not among the six
 # Needs ../lookup-map/results/<RUN>/reads_{1,2}.fastq.gz (lookup-map run.sh) and ../lookup-truth/results/genes/<b>.faa
@@ -57,6 +61,8 @@ if ! command -v minimap2 >/dev/null; then
     mkdir -p "$out/bin" && printf '#!/bin/sh\nexec singularity exec --bind %s "%s" minimap2 "$@"\n' "$work" "$sif" > "$out/bin/minimap2"
     chmod +x "$out/bin/minimap2" && export PATH=$out/bin:$PATH
 fi
+dsif=$(realpath ../images)/diamond-2.2.8.sif
+[[ -s $dsif ]] || singularity pull "$dsif" docker://quay.io/biocontainers/diamond:2.2.8--he361c42_0
 # DIAMOND lines against the mock's proteins: zymo-snv's, else made here
 lines=../zymo-snv/results/$RUN
 if [[ -s $lines/genes.r2.tsv ]]; then
@@ -65,8 +71,6 @@ else
     lines=$out
     if [[ ! -s $lines/genes.r2.tsv ]]; then
         [[ -s $genes/$b.dmnd ]] || { echo "no $genes/$b.dmnd: run lookup-truth (setup) first" >&2; exit 1; }
-        dsif=$(realpath ../images)/diamond-2.2.8.sif
-        [[ -s $dsif ]] || singularity pull "$dsif" docker://quay.io/biocontainers/diamond:2.2.8--he361c42_0
         for m in 1 2; do
             singularity exec --bind "$out" --bind "$map" --bind "$genes" "$dsif" diamond blastx --db "$genes/$b.dmnd" \
                 --query "$map/reads_$m.fastq.gz" --threads "$t" --sensitive -F 15 --top 10 \
@@ -92,6 +96,15 @@ for eh in ${ARMS:-none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,po
         (cd "$work" && EH=$eh ${tm[@]+"${tm[@]}"} $PY "$METHODS" "$work" 0) > "$out/$arm.txt" 2>&1
         rm -rf "$out/$arm" && mkdir -p "$out/$arm" && mv "$work"/out0.* "$out/$arm/"
         [[ ! -s $work/err0.json ]] || mv "$work/err0.json" "$out/$arm/"
+    fi
+    # the asm paths against the mock's proteins: tally.py counts a path as a haplotype of a target
+    # only where its best protein is that target and it overlaps the target's main path
+    a=$out/$arm/out0.asm
+    if [[ -s $a.tsv && ! -s $a.p2g.tsv ]]; then
+        awk -F'\t' '{print ">"NR-1"\n"$5}' "$a.tsv" > "$a.fa"
+        singularity exec --bind "$out" --bind "$genes" "$dsif" diamond blastx --db "$genes/$b.dmnd" --query "$a.fa" \
+            --threads "$t" --sensitive -k 5 --outfmt 6 qseqid sseqid pident length qstart qend sstart send bitscore \
+            --out "$a.p2g.tsv.tmp" && mv "$a.p2g.tsv.tmp" "$a.p2g.tsv"
     fi
     $PY "$here/tally.py" "$work/targets.tsv" "$out/$arm" "$RUN" "$arm" "$b"
 done
