@@ -359,10 +359,19 @@ def run(faa: Path, consensus: Path, reads: list[Path], out: Path, threads: int =
     haplotypes, and the out-of-reference paths), and the counts."""
     out.mkdir(parents=True, exist_ok=True)
     targets = {ln[1:].split()[0] for ln in consensus.read_text().splitlines() if ln.startswith(">")}
-    db = out / "proteins"
-    subprocess.run(["diamond", "makedb", "--in", str(faa), "-d", str(db), "--quiet",
-                    "--threads", str(threads)], check=True)  # fmt: skip
-    lines = [blastx(db, r, out / f"reads.r{m}.tsv", threads, True) for m, r in enumerate(reads, 1)]
+    # reads search the targets alone (recruit keeps only their lines); paths, few, all the proteins
+    tfa, keep = out / "targets.faa", False
+    with open(faa) as f, open(tfa, "w") as g:
+        for line in f:
+            if line.startswith(">"):
+                keep = line[1:].split()[0] in targets
+            if keep:
+                g.write(line)
+    db, tdb = out / "proteins", out / "targets"
+    for src, d in ((faa, db), (tfa, tdb)):
+        subprocess.run(["diamond", "makedb", "--in", str(src), "-d", str(d), "--quiet",
+                        "--threads", str(threads)], check=True)  # fmt: skip
+    lines = [blastx(tdb, r, out / f"reads.r{m}.tsv", threads, True) for m, r in enumerate(reads, 1)]
     comps = recruit(lines, reads, targets)
     haps = [(ts, assemble(pairs)) for ts, pairs in comps]
     paths = out / "paths.fa"
@@ -380,7 +389,14 @@ def run(faa: Path, consensus: Path, reads: list[Path], out: Path, threads: int =
             )
             if cls in ("main", "haplotype", "out_of_reference"):
                 g.write(f">{prot}|{cls}|{ci}.{h} pi={pi:.4f} pident={pid:.1f}\n{seq}\n")
-    for p in (db.with_suffix(".dmnd"), paths, *lines, out / "paths.tsv"):
+    for p in (
+        db.with_suffix(".dmnd"),
+        tdb.with_suffix(".dmnd"),
+        tfa,
+        paths,
+        *lines,
+        out / "paths.tsv",
+    ):
         p.unlink(missing_ok=True)
     counts = Counter(r[4] for r in rows)
     fam = {(r[0], r[5]) for r in rows if r[8]}
