@@ -29,9 +29,11 @@ import gzip
 import json
 import subprocess
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from difflib import SequenceMatcher
 from itertools import combinations
 from pathlib import Path
+from typing import Any
 
 K, REL, MIN_PI, SHARE, BEAM = 31, 0.08, 0.03, 0.2, 64
 SAME, OOR, OVERLAP = 95.0, 90.0, 30
@@ -48,6 +50,9 @@ FIELDS = [
     "qframe",
 ]
 COMP = str.maketrans("ACGTN", "TGCAN")
+Pairs = dict[str, tuple[str, str]]
+Links = defaultdict[int, set[int]]
+Graph = tuple[list[str], Links, Links, list[float], dict[str, tuple[int, int]]]
 
 
 def rc(s: str) -> str:
@@ -59,7 +64,7 @@ def pair_name(q: str) -> str:
     return q[:-2] if q[-2:] in ("/1", "/2") else q
 
 
-def fastq(path: Path):
+def fastq(path: Path) -> Iterator[tuple[str, str]]:
     op = gzip.open if str(path).endswith(".gz") else open
     with op(path, "rt") as f:
         while h := f.readline():
@@ -80,10 +85,13 @@ def blastx(db: Path, query: Path, out: Path, threads: int, top: bool) -> Path:
     return out
 
 
-def recruit(lines: list[Path], reads: list[Path], targets: set[str]):
+def recruit(
+    lines: list[Path], reads: list[Path], targets: set[str]
+) -> list[tuple[list[str], Pairs]]:
     """[(targets, {pair: (mate 1 or 2 on the coding strand, the other mate, reverse-complemented
     to the same strand)})] from the reads' lines to targets."""
-    hits, frame = defaultdict(set), {}
+    hits: defaultdict[str, set[str]] = defaultdict(set)
+    frame: dict[tuple[str, int], dict[str, tuple[float, int]]] = {}
     for m, path in enumerate(lines, 1):
         with open(path) as fh:
             for line in fh:
@@ -95,18 +103,18 @@ def recruit(lines: list[Path], reads: list[Path], targets: set[str]):
                 cur = frame.setdefault((q, m), {})
                 if f[1] not in cur or bits > cur[f[1]][0]:
                     cur[f[1]] = (bits, fr)
-    seqs = {}
+    seqs: dict[tuple[str, int], str] = {}
     for m, path in enumerate(reads, 1):
         for name, s in fastq(path):
             if (q := pair_name(name)) in hits:
                 seqs[(q, m)] = s
-    pairs_of = defaultdict(set)
+    pairs_of: defaultdict[str, set[str]] = defaultdict(set)
     for q, ts in hits.items():
         for t in ts:
             pairs_of[t].add(q)
     parent = {t: t for t in pairs_of}
 
-    def find(x):
+    def find(x: str) -> str:
         while parent[x] != x:
             parent[x] = parent[parent[x]]
             x = parent[x]
@@ -114,21 +122,21 @@ def recruit(lines: list[Path], reads: list[Path], targets: set[str]):
 
     # targets sharing pairs: only those a pair names together can (pairs_of is small per pair)
     together = Counter(tuple(sorted(ts)) for ts in hits.values() if len(ts) > 1)
-    seen = set()
-    for ts in together:
-        for a, b in combinations(ts, 2):
+    seen: set[tuple[str, str]] = set()
+    for tup in together:
+        for a, b in combinations(tup, 2):
             if (a, b) in seen:
                 continue
             seen.add((a, b))
             if len(pairs_of[a] & pairs_of[b]) >= SHARE * min(len(pairs_of[a]), len(pairs_of[b])):
                 parent[find(a)] = find(b)
-    comps = defaultdict(set)
+    comps: defaultdict[str, set[str]] = defaultdict(set)
     for t in pairs_of:
         comps[find(t)].add(t)
     out = []
-    for ts in comps.values():
-        pairs = {}
-        for q in sorted(set().union(*(pairs_of[t] for t in ts))):
+    for ts in sorted(comps.values(), key=min):
+        pairs: Pairs = {}
+        for q in sorted(set[str]().union(*(pairs_of[t] for t in ts))):
             best = max(
                 ((bits, m, fr) for m in (1, 2) for t, (bits, fr) in frame.get((q, m), {}).items()
                  if t in ts),
@@ -140,18 +148,21 @@ def recruit(lines: list[Path], reads: list[Path], targets: set[str]):
     return out
 
 
-def unitigs(kmers: dict[str, int]):
+def unitigs(kmers: dict[str, int]) -> Graph:
     """Compact the k-mer set: (seqs, {unitig: successors}, {unitig: predecessors}, coverage,
     {k-mer: (unitig, offset)})."""
     ks = set(kmers)
 
-    def succ(x):
+    def succ(x: str) -> list[str]:
         return [y for b in "ACGT" if (y := x[1:] + b) in ks]
 
-    def pred(x):
+    def pred(x: str) -> list[str]:
         return [y for b in "ACGT" if (y := b + x[:-1]) in ks]
 
-    seen, tigs, cov, where = set(), [], [], {}
+    seen: set[str] = set()
+    tigs: list[str] = []
+    cov: list[float] = []
+    where: dict[str, tuple[int, int]] = {}
     for x in ks:
         if x in seen:
             continue
@@ -174,7 +185,8 @@ def unitigs(kmers: dict[str, int]):
             where[y] = (u, i)
         tigs.append(path[0] + "".join(y[-1] for y in path[1:]))
         cov.append(sum(kmers[y] for y in path) / len(path))
-    out, inn = defaultdict(set), defaultdict(set)
+    out: Links = defaultdict(set)
+    inn: Links = defaultdict(set)
     for u, s in enumerate(tigs):
         for y in succ(s[-K:]):
             v = where[y][0]
@@ -183,7 +195,7 @@ def unitigs(kmers: dict[str, int]):
     return tigs, out, inn, cov, where
 
 
-def clean(kmers: dict[str, int]):
+def clean(kmers: dict[str, int]) -> Graph:
     """Drop branch arms under REL of the strongest alternative, and dead-end tips under 2K at
     under 0.2 of their neighbour's coverage, until stable."""
     while True:
@@ -206,8 +218,8 @@ def clean(kmers: dict[str, int]):
                 kmers.pop(s[i : i + K], None)
 
 
-def thread(seq: str, where) -> list[int]:
-    path = []
+def thread(seq: str, where: dict[str, tuple[int, int]]) -> list[int]:
+    path: list[int] = []
     for i in range(len(seq) - K + 1):
         w = where.get(seq[i : i + K])
         if w and (not path or path[-1] != w[0]):
@@ -217,40 +229,43 @@ def thread(seq: str, where) -> list[int]:
 
 def assemble(pairs: dict[str, tuple[str, str]]) -> list[tuple[float, str]]:
     """[(pi, sequence)] of a component's haplotypes, the most abundant first."""
-    mols = defaultdict(list)  # duplicates share both oriented 20-base ends
+    mols: defaultdict[tuple[str, str], list[str]] = defaultdict(
+        list
+    )  # duplicates share both oriented 20-base ends
     for q, (r1, r2) in pairs.items():
         mols[(r1[:20], r2[-20:])].append(q)
-    counts = Counter()
+    counts: Counter[str] = Counter()
     for qs in mols.values():
         counts.update({s[i : i + K] for q in qs for s in pairs[q] for i in range(len(s) - K + 1)})
     kmers = {x: c for x, c in counts.items() if c >= 2 and "N" not in x}
     if not kmers:
         return []
     tigs, out, inn, cov, where = clean(kmers)
-    alt = defaultdict(set)  # arms of the same branch point
+    alt: Links = defaultdict(set)  # arms of the same branch point
     for u in range(len(tigs)):
-        for nb in (out[u], inn[u]):
-            if len(nb) > 1:
-                for v in nb:
-                    alt[v] |= nb - {v}
+        for arms in (out[u], inn[u]):
+            if len(arms) > 1:
+                for v in arms:
+                    alt[v] |= arms - {v}
     sets = [set(thread(r1, where)) | set(thread(r2, where)) for r1, r2 in pairs.values()]
-    by_tig = defaultdict(list)
+    by_tig: defaultdict[int, list[int]] = defaultdict(list)
     for i, s in enumerate(sets):
         for u in s:
             by_tig[u].append(i)
 
-    def compatible(i, onpath):
+    def compatible(i: int, onpath: set[int]) -> bool:
         return not any((alt[u] & onpath) and u not in onpath for u in sets[i])
 
-    done, beam = [], [[u] for u in range(len(tigs)) if not inn[u]]
+    done: list[list[int]] = []
+    beam = [[u] for u in range(len(tigs)) if not inn[u]]
     while beam:
-        nxt = []
+        nxt: list[list[int]] = []
         for p in beam:
             nb = [v for v in out[p[-1]] if v not in p]
             if len(nb) <= 1:
                 (nxt if nb else done).append(p + nb if nb else p)
                 continue
-            onpath, linked = set(p), []
+            onpath, linked = set(p), list[int]()
             # read threading: the arms pairs link to the latest branch arm on the path they reach
             for arm in [u for u in p if alt[u]][::-1]:
                 sup = {
@@ -266,7 +281,7 @@ def assemble(pairs: dict[str, tuple[str, str]]) -> list[tuple[float, str]]:
     if not done:
         return []
     seqs = [tigs[p[0]] + "".join(tigs[u][K - 1 :] for u in p[1:]) for p in done]
-    keep = []  # a better-covered path's copy but for up to 2K bases at either end goes
+    keep: list[int] = []  # a better-covered path's copy but for up to 2K bases at either end goes
     for j in sorted(range(len(done)), key=lambda j: -sum(cov[u] * len(tigs[u]) for u in done[j])):
         core = seqs[j][2 * K : len(seqs[j]) - 2 * K]
         if not (len(core) >= K and any(core in seqs[o] for o in keep)):
@@ -296,7 +311,7 @@ def four_gamete(seqs: list[str]) -> int:
     m = seqs[0]
     obs = [dict.fromkeys(range(len(m)), True)]
     for s in seqs[1:]:
-        o = {}
+        o: dict[int, bool] = {}
         for tag, i1, i2, j1, j2 in SequenceMatcher(None, m, s, autojunk=False).get_opcodes():
             if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1):
                 o.update({i1 + k: m[i1 + k] == s[j1 + k] for k in range(i2 - i1)})
@@ -309,15 +324,18 @@ def four_gamete(seqs: list[str]) -> int:
     return n
 
 
-def classify(comps_haps, lines: Path):
+def classify(
+    comps_haps: list[tuple[list[str], list[tuple[float, str]]]], lines: Path
+) -> list[list[Any]]:
     """Rows (component, targets, hap, pi, class, protein, pident, aa span, family, sequence)."""
-    best = {}
+    best: dict[str, tuple[str, float, tuple[int, int], float]] = {}
     with open(lines) as fh:
         for line in fh:
             f = line.split("\t")
             if f[0] not in best or float(f[8]) > best[f[0]][3]:
                 best[f[0]] = (f[1], float(f[2]), (int(f[6]), int(f[7])), float(f[8]))
-    rows, own = [], defaultdict(list)
+    rows: list[list[Any]] = []
+    own: defaultdict[tuple[int, str], list[int]] = defaultdict(list)
     for ci, (ts, haps) in enumerate(comps_haps):
         for h, (pi, seq) in enumerate(haps):
             b = best.get(f"{ci}.{h}")
@@ -338,23 +356,25 @@ def classify(comps_haps, lines: Path):
         idx.sort(key=lambda i: -rows[i][3])
         s0, e0 = rows[idx[0]][7]
         rows[idx[0]][4] = "main"
-        haps = [idx[0]]
+        hidx = [idx[0]]
         for i in idx[1:]:
             s, e = rows[i][7]
             if min(e, e0) - max(s, s0) >= OVERLAP:
                 rows[i][4] = "haplotype"
-                haps.append(i)
+                hidx.append(i)
             else:
                 rows[i][4] = "fragment"
-        if len(haps) >= 4 and four_gamete([rows[i][9] for i in haps]):
+        if len(hidx) >= 4 and four_gamete([rows[i][9] for i in hidx]):
             for i in idx:
                 rows[i][8] = True
-            for i in haps[1:]:
+            for i in hidx[1:]:
                 rows[i][4] = "family"
     return rows
 
 
-def run(faa: Path, consensus: Path, reads: list[Path], out: Path, threads: int = 1) -> dict:
+def run(
+    faa: Path, consensus: Path, reads: list[Path], out: Path, threads: int = 1
+) -> dict[str, int]:
     """haplotypes.tsv (every path, by class), haplotypes.fna (the targets' main paths and
     haplotypes, and the out-of-reference paths), and the counts."""
     out.mkdir(parents=True, exist_ok=True)
