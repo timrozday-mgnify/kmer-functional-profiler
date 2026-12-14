@@ -87,6 +87,21 @@ def route_command(
     )
 
 
+@app.command(name="asm")
+def asm_command(
+    faa: Annotated[Path, typer.Argument(help="The sample's proteins (the map reference)")],
+    consensus: Annotated[Path, typer.Argument(help="call's consensus.fna (its targets)")],
+    out_dir: Path,
+    reads: Annotated[list[Path], typer.Option(help="call's recruited_1/2.fq.gz; repeatable")],
+    threads: int = 1,
+) -> None:
+    """Haplotypes of call's targets by local assembly of the pairs it recruited (DIAMOND on
+    PATH): haplotypes.tsv (every path, by class), haplotypes.fna; print counts."""
+    from kfp_pileup.assemble import run
+
+    typer.echo(json.dumps(run(faa, consensus, reads, out_dir, threads)))
+
+
 @app.command(name="call")
 def call_command(
     ref_dir: Annotated[Path, typer.Argument(help="Output of `reference`")],

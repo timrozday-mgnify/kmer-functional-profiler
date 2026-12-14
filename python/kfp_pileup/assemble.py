@@ -1,0 +1,413 @@
+"""Per-target haplotypes by local assembly, beside call's pileup (hpc/kfp-ablations/asm-vs-msa,
+README "Real reads").
+
+The pairs call recruited are aligned again by DIAMOND blastx against the sample's proteins (they
+are a small share of the sample), and a pair goes to every target either mate has a line to;
+targets sharing >= SHARE of the smaller one's pairs form a component. Reads are put on the targets'
+coding strand by their best line's frame. Per component: a de Bruijn graph (k = K, k-mers in >= 2
+molecules, a molecule being a pair and its duplicates), branch arms under REL of the strongest
+alternative and short low-coverage tips cut, then haplotypes as paths read off by a beam that
+follows read pairs across branches; a path that is a better-covered one but for up to 2K bases at
+either end goes (a foreign end a deep library repeats); an EM over the paths with each pair's
+compatible paths; paths under MIN_PI go.
+
+Each path then goes to its best protein (DIAMOND blastx against the same proteins):
+  main / haplotype / fragment   a target of its component: the highest-pi path, one overlapping it
+                                by >= OVERLAP aa, or one beside it
+  family                        a target with >= 4 such paths that fail the four-gamete test
+                                (strains of a gene descend clonally and show at most three of the
+                                four allele combinations at two sites; mosaics of a family's copies
+                                show four): its haplotypes are not reported as such
+  reassigned                    another protein at >= SAME % (another gene's reads)
+  out_of_reference              under OOR % to every protein: a relative the reference lacks
+  other                         another protein at OOR to SAME %; noncoding: no line
+On the Zymo mocks (one strain a species) this leaves 109 false haplotypes over 1,107 targets, where
+the pileup route's mixture makes 429; about half the targets come back whole.
+"""
+
+import gzip
+import json
+import subprocess
+from collections import Counter, defaultdict
+from difflib import SequenceMatcher
+from itertools import combinations
+from pathlib import Path
+
+K, REL, MIN_PI, SHARE, BEAM = 31, 0.08, 0.03, 0.2, 64
+SAME, OOR, OVERLAP = 95.0, 90.0, 30
+FIELDS = [
+    "qseqid",
+    "sseqid",
+    "pident",
+    "length",
+    "qstart",
+    "qend",
+    "sstart",
+    "send",
+    "bitscore",
+    "qframe",
+]
+COMP = str.maketrans("ACGTN", "TGCAN")
+
+
+def rc(s: str) -> str:
+    return s.translate(COMP)[::-1]
+
+
+def pair_name(q: str) -> str:
+    """A mate's name without the /1 or /2 some FASTQ files end it with."""
+    return q[:-2] if q[-2:] in ("/1", "/2") else q
+
+
+def fastq(path: Path):
+    op = gzip.open if str(path).endswith(".gz") else open
+    with op(path, "rt") as f:
+        while h := f.readline():
+            s = f.readline().strip()
+            f.readline()
+            f.readline()
+            yield h[1:].split()[0], s.upper()
+
+
+def blastx(db: Path, query: Path, out: Path, threads: int, top: bool) -> Path:
+    """DIAMOND blastx, kap map's settings for reads (top: --top 10) or the 5 best for paths."""
+    keep = ["--top", "10", "-F", "15"] if top else ["-k", "5"]
+    subprocess.run(
+        ["diamond", "blastx", "--db", str(db), "--query", str(query), "--out", str(out),
+         "--threads", str(threads), "--sensitive", *keep, "--quiet", "--outfmt", "6", *FIELDS],
+        check=True,
+    )  # fmt: skip
+    return out
+
+
+def recruit(lines: list[Path], reads: list[Path], targets: set[str]):
+    """[(targets, {pair: (mate 1 or 2 on the coding strand, the other mate, reverse-complemented
+    to the same strand)})] from the reads' lines to targets."""
+    hits, frame = defaultdict(set), {}
+    for m, path in enumerate(lines, 1):
+        with open(path) as fh:
+            for line in fh:
+                f = line.split("\t")
+                if f[1] not in targets:
+                    continue
+                q, bits, fr = pair_name(f[0]), float(f[8]), int(f[9])
+                hits[q].add(f[1])
+                cur = frame.setdefault((q, m), {})
+                if f[1] not in cur or bits > cur[f[1]][0]:
+                    cur[f[1]] = (bits, fr)
+    seqs = {}
+    for m, path in enumerate(reads, 1):
+        for name, s in fastq(path):
+            if (q := pair_name(name)) in hits:
+                seqs[(q, m)] = s
+    pairs_of = defaultdict(set)
+    for q, ts in hits.items():
+        for t in ts:
+            pairs_of[t].add(q)
+    parent = {t: t for t in pairs_of}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    # targets sharing pairs: only those a pair names together can (pairs_of is small per pair)
+    together = Counter(tuple(sorted(ts)) for ts in hits.values() if len(ts) > 1)
+    seen = set()
+    for ts in together:
+        for a, b in combinations(ts, 2):
+            if (a, b) in seen:
+                continue
+            seen.add((a, b))
+            if len(pairs_of[a] & pairs_of[b]) >= SHARE * min(len(pairs_of[a]), len(pairs_of[b])):
+                parent[find(a)] = find(b)
+    comps = defaultdict(set)
+    for t in pairs_of:
+        comps[find(t)].add(t)
+    out = []
+    for ts in comps.values():
+        pairs = {}
+        for q in sorted(set().union(*(pairs_of[t] for t in ts))):
+            best = max(
+                ((bits, m, fr) for m in (1, 2) for t, (bits, fr) in frame.get((q, m), {}).items()
+                 if t in ts),
+            )  # fmt: skip
+            _, m, fr = best
+            r1, r2 = seqs.get((q, 1), ""), seqs.get((q, 2), "")
+            pairs[q] = (r1, rc(r2)) if (fr > 0) == (m == 1) else (r2, rc(r1))
+        out.append((sorted(ts), pairs))
+    return out
+
+
+def unitigs(kmers: dict[str, int]):
+    """Compact the k-mer set: (seqs, {unitig: successors}, {unitig: predecessors}, coverage,
+    {k-mer: (unitig, offset)})."""
+    ks = set(kmers)
+
+    def succ(x):
+        return [y for b in "ACGT" if (y := x[1:] + b) in ks]
+
+    def pred(x):
+        return [y for b in "ACGT" if (y := b + x[:-1]) in ks]
+
+    seen, tigs, cov, where = set(), [], [], {}
+    for x in ks:
+        if x in seen:
+            continue
+        s = x
+        while True:
+            p = pred(s)
+            if len(p) != 1 or len(succ(p[0])) != 1 or p[0] == x:
+                break
+            s = p[0]
+        path = [s]
+        seen.add(s)
+        while True:
+            n = succ(path[-1])
+            if len(n) != 1 or len(pred(n[0])) != 1 or n[0] in seen:
+                break
+            path.append(n[0])
+            seen.add(n[0])
+        u = len(tigs)
+        for i, y in enumerate(path):
+            where[y] = (u, i)
+        tigs.append(path[0] + "".join(y[-1] for y in path[1:]))
+        cov.append(sum(kmers[y] for y in path) / len(path))
+    out, inn = defaultdict(set), defaultdict(set)
+    for u, s in enumerate(tigs):
+        for y in succ(s[-K:]):
+            v = where[y][0]
+            out[u].add(v)
+            inn[v].add(u)
+    return tigs, out, inn, cov, where
+
+
+def clean(kmers: dict[str, int]):
+    """Drop branch arms under REL of the strongest alternative, and dead-end tips under 2K at
+    under 0.2 of their neighbour's coverage, until stable."""
+    while True:
+        tigs, out, inn, cov, where = unitigs(kmers)
+        drop = set()
+        for u in range(len(tigs)):
+            for nb, back in ((out[u], inn), (inn[u], out)):
+                if len(nb) > 1:
+                    top = max(cov[v] for v in nb)
+                    drop |= {v for v in nb if len(back[v]) == 1 and cov[v] < REL * top}
+            if (not out[u] or not inn[u]) and len(tigs[u]) < 2 * K:
+                nb = out[u] | inn[u]
+                if nb and cov[u] < 0.2 * max(cov[v] for v in nb):
+                    drop.add(u)
+        if not drop:
+            return tigs, out, inn, cov, where
+        for u in drop:
+            s = tigs[u]
+            for i in range(len(s) - K + 1):
+                kmers.pop(s[i : i + K], None)
+
+
+def thread(seq: str, where) -> list[int]:
+    path = []
+    for i in range(len(seq) - K + 1):
+        w = where.get(seq[i : i + K])
+        if w and (not path or path[-1] != w[0]):
+            path.append(w[0])
+    return path
+
+
+def assemble(pairs: dict[str, tuple[str, str]]) -> list[tuple[float, str]]:
+    """[(pi, sequence)] of a component's haplotypes, the most abundant first."""
+    mols = defaultdict(list)  # duplicates share both oriented 20-base ends
+    for q, (r1, r2) in pairs.items():
+        mols[(r1[:20], r2[-20:])].append(q)
+    counts = Counter()
+    for qs in mols.values():
+        counts.update({s[i : i + K] for q in qs for s in pairs[q] for i in range(len(s) - K + 1)})
+    kmers = {x: c for x, c in counts.items() if c >= 2 and "N" not in x}
+    if not kmers:
+        return []
+    tigs, out, inn, cov, where = clean(kmers)
+    alt = defaultdict(set)  # arms of the same branch point
+    for u in range(len(tigs)):
+        for nb in (out[u], inn[u]):
+            if len(nb) > 1:
+                for v in nb:
+                    alt[v] |= nb - {v}
+    sets = [set(thread(r1, where)) | set(thread(r2, where)) for r1, r2 in pairs.values()]
+    by_tig = defaultdict(list)
+    for i, s in enumerate(sets):
+        for u in s:
+            by_tig[u].append(i)
+
+    def compatible(i, onpath):
+        return not any((alt[u] & onpath) and u not in onpath for u in sets[i])
+
+    done, beam = [], [[u] for u in range(len(tigs)) if not inn[u]]
+    while beam:
+        nxt = []
+        for p in beam:
+            nb = [v for v in out[p[-1]] if v not in p]
+            if len(nb) <= 1:
+                (nxt if nb else done).append(p + nb if nb else p)
+                continue
+            onpath, linked = set(p), []
+            # read threading: the arms pairs link to the latest branch arm on the path they reach
+            for arm in [u for u in p if alt[u]][::-1]:
+                sup = {
+                    v: sum(1 for i in by_tig[v] if arm in sets[i] and compatible(i, onpath | {v}))
+                    for v in nb
+                }
+                if any(sup.values()):
+                    linked = [v for v in nb if sup[v] > 0]
+                    break
+            nxt += [p + [v] for v in linked or nb]
+        nxt.sort(key=lambda p: -sum(cov[u] * len(tigs[u]) for u in p))
+        beam = nxt[:BEAM]
+    if not done:
+        return []
+    seqs = [tigs[p[0]] + "".join(tigs[u][K - 1 :] for u in p[1:]) for p in done]
+    keep = []  # a better-covered path's copy but for up to 2K bases at either end goes
+    for j in sorted(range(len(done)), key=lambda j: -sum(cov[u] * len(tigs[u]) for u in done[j])):
+        core = seqs[j][2 * K : len(seqs[j]) - 2 * K]
+        if not (len(core) >= K and any(core in seqs[o] for o in keep)):
+            keep.append(j)
+    done, seqs = [done[j] for j in sorted(keep)], [seqs[j] for j in sorted(keep)]
+    psets = [set(p) for p in done]
+    comp = [c for s in sets if s and (c := [j for j, ps in enumerate(psets) if s <= ps])]
+    pi = [1 / len(done)] * len(done)
+    for _ in range(3):
+        for _ in range(200):
+            new = [0.0] * len(done)
+            for c in comp:
+                z = sum(pi[j] for j in c)
+                for j in c:
+                    new[j] += pi[j] / z if z else 0.0
+            tot = sum(new) or 1
+            pi = [x / tot for x in new]
+        pi = [x if x >= MIN_PI else 0.0 for x in pi]
+        tot = sum(pi) or 1
+        pi = [x / tot for x in pi]
+    return sorted(((pi[j], seqs[j]) for j in range(len(done)) if pi[j] > 0), reverse=True)
+
+
+def four_gamete(seqs: list[str]) -> int:
+    """Site pairs, among paths of one gene (seqs[0] the main one, the others aligned to it),
+    covered by >= 4 paths and showing all four allele combinations."""
+    m = seqs[0]
+    obs = [dict.fromkeys(range(len(m)), True)]
+    for s in seqs[1:]:
+        o = {}
+        for tag, i1, i2, j1, j2 in SequenceMatcher(None, m, s, autojunk=False).get_opcodes():
+            if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1):
+                o.update({i1 + k: m[i1 + k] == s[j1 + k] for k in range(i2 - i1)})
+        obs.append(o)
+    var = sorted({k for o in obs for k, v in o.items() if not v})
+    n = 0
+    for x, y in combinations(var, 2):
+        cover = [(o[x], o[y]) for o in obs if x in o and y in o]
+        n += len(cover) >= 4 and len(set(cover)) == 4
+    return n
+
+
+def classify(comps_haps, lines: Path):
+    """Rows (component, targets, hap, pi, class, protein, pident, aa span, family, sequence)."""
+    best = {}
+    with open(lines) as fh:
+        for line in fh:
+            f = line.split("\t")
+            if f[0] not in best or float(f[8]) > best[f[0]][3]:
+                best[f[0]] = (f[1], float(f[2]), (int(f[6]), int(f[7])), float(f[8]))
+    rows, own = [], defaultdict(list)
+    for ci, (ts, haps) in enumerate(comps_haps):
+        for h, (pi, seq) in enumerate(haps):
+            b = best.get(f"{ci}.{h}")
+            if b is None:
+                cls = "noncoding"
+            elif b[0] in ts:
+                cls = "own"
+                own[(ci, b[0])].append(len(rows))
+            elif b[1] >= SAME:
+                cls = "reassigned"
+            elif b[1] < OOR:
+                cls = "out_of_reference"
+            else:
+                cls = "other"
+            rows.append([ci, ",".join(ts), h, pi, cls, b[0] if b else "", b[1] if b else 0.0,
+                         b[2] if b else (0, 0), False, seq])  # fmt: skip
+    for idx in own.values():
+        idx.sort(key=lambda i: -rows[i][3])
+        s0, e0 = rows[idx[0]][7]
+        rows[idx[0]][4] = "main"
+        haps = [idx[0]]
+        for i in idx[1:]:
+            s, e = rows[i][7]
+            if min(e, e0) - max(s, s0) >= OVERLAP:
+                rows[i][4] = "haplotype"
+                haps.append(i)
+            else:
+                rows[i][4] = "fragment"
+        if len(haps) >= 4 and four_gamete([rows[i][9] for i in haps]):
+            for i in idx:
+                rows[i][8] = True
+            for i in haps[1:]:
+                rows[i][4] = "family"
+    return rows
+
+
+def run(faa: Path, consensus: Path, reads: list[Path], out: Path, threads: int = 1) -> dict:
+    """haplotypes.tsv (every path, by class), haplotypes.fna (the targets' main paths and
+    haplotypes, and the out-of-reference paths), and the counts."""
+    out.mkdir(parents=True, exist_ok=True)
+    targets = {ln[1:].split()[0] for ln in consensus.read_text().splitlines() if ln.startswith(">")}
+    db = out / "proteins"
+    subprocess.run(["diamond", "makedb", "--in", str(faa), "-d", str(db), "--quiet",
+                    "--threads", str(threads)], check=True)  # fmt: skip
+    lines = [blastx(db, r, out / f"reads.r{m}.tsv", threads, True) for m, r in enumerate(reads, 1)]
+    comps = recruit(lines, reads, targets)
+    haps = [(ts, assemble(pairs)) for ts, pairs in comps]
+    paths = out / "paths.fa"
+    paths.write_text(
+        "".join(
+            f">{ci}.{h}\n{s}\n" for ci, (_, hs) in enumerate(haps) for h, (_, s) in enumerate(hs)
+        )
+    )
+    rows = classify(haps, blastx(db, paths, out / "paths.tsv", threads, False))
+    with open(out / "haplotypes.tsv", "w") as f, open(out / "haplotypes.fna", "w") as g:
+        f.write("component\ttargets\thap\tpi\tclass\tprotein\tpident\tfamily\tlength\tsequence\n")
+        for ci, ts, h, pi, cls, prot, pid, _, fam, seq in rows:
+            f.write(
+                f"{ci}\t{ts}\t{h}\t{pi:.4f}\t{cls}\t{prot}\t{pid:.1f}\t{fam}\t{len(seq)}\t{seq}\n"
+            )
+            if cls in ("main", "haplotype", "out_of_reference"):
+                g.write(f">{prot}|{cls}|{ci}.{h} pi={pi:.4f} pident={pid:.1f}\n{seq}\n")
+    for p in (db.with_suffix(".dmnd"), paths, *lines, out / "paths.tsv"):
+        p.unlink(missing_ok=True)
+    counts = Counter(r[4] for r in rows)
+    fam = {(r[0], r[5]) for r in rows if r[8]}
+    return {"targets": len(targets), "components": len(comps), "paths": len(rows),
+            "families": len(fam), **dict(sorted(counts.items()))}  # fmt: skip
+
+
+if __name__ == "__main__":  # a check: a two-strain gene gives two haplotypes; a mosaic set fails
+    import random
+
+    rng = random.Random(1)
+    a = "".join(rng.choice("ACGT") for _ in range(900))
+    b = "".join(c if i % 97 else "ACGT"[("ACGT".index(c) + 1) % 4] for i, c in enumerate(a))
+    pairs, n = {}, 0
+    for src, depth in ((a, 30), (b, 15)):
+        for _ in range(depth * len(src) // 300):
+            i = rng.randrange(len(src) - 350)
+            pairs[f"r{n}"] = (src[i : i + 150], src[i + 200 : i + 350])
+            n += 1
+    got = assemble(pairs)
+    assert len(got) == 2, [p for p, _ in got]
+    assert a[50:-50] in got[0][1] and b[50:-50] in got[1][1]
+    assert abs(got[0][0] - 2 / 3) < 0.1, got[0][0]
+    x = "".join(rng.choice("ACGT") for _ in range(200))
+    y = x[:50] + "T" + x[51:150] + "G" + x[151:]
+    z = x[:50] + "T" + x[51:]
+    w = x[:150] + "G" + x[151:]
+    assert four_gamete([x, z, w, y]) == 1  # all four of (50, 150): mosaic
+    assert four_gamete([x, z, y, y]) == 0  # nested: clonal
+    print(json.dumps({"haplotypes": [round(p, 2) for p, _ in got]}))

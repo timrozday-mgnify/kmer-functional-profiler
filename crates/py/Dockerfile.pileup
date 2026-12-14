@@ -1,5 +1,6 @@
-# kfp-pileup (the kfp Python package with its Rust extension), molpile, minimap2 and GNU time: the raw-reads
-# pipeline's PFAM_PILEUP (kfp-pileup call on kap map's lines) and PFAM_MOLPILE (minimap2, then molpile). Built from
+# kfp-pileup (the kfp Python package with its Rust extension), molpile, minimap2, DIAMOND and GNU time: the raw-reads
+# pipeline's PFAM_PILEUP (kfp-pileup call on kap map's lines), PFAM_MOLPILE (minimap2, then molpile) and PFAM_ASM
+# (kfp-pileup asm). Built from
 # the committed tree (the repo root holds many GB of results, so the context is git's archive):
 #
 #   git archive --format=tar HEAD Cargo.toml Cargo.lock pyproject.toml uv.lock README.md crates python |
@@ -24,10 +25,13 @@ RUN python3 -m venv /opt/b && /opt/b/bin/pip install --no-cache-dir "maturin>=1.
 
 FROM python:3.11-slim-bookworm
 # procps gives Nextflow its ps
-RUN apt-get update && apt-get install -y --no-install-recommends minimap2 time procps \
+RUN apt-get update && apt-get install -y --no-install-recommends minimap2 time procps curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# DIAMOND for kfp-pileup asm (the static release; PFAM_ASM)
+RUN curl -sSL https://github.com/bbuchfink/diamond/releases/download/v2.1.11/diamond-linux64.tar.gz \
+    | tar -xz -C /usr/local/bin diamond
 COPY --from=build /wheels /wheels
 RUN pip install --no-cache-dir -r /wheels/requirements.txt /wheels/*.whl && rm -rf /wheels
 COPY --from=build /src/target/release/molpile /usr/local/bin/molpile
 ENV PYTHONDONTWRITEBYTECODE=1
-RUN kfp-pileup --help > /dev/null && molpile 2>&1 | grep -q usage
+RUN kfp-pileup --help > /dev/null && molpile 2>&1 | grep -q usage && diamond version
