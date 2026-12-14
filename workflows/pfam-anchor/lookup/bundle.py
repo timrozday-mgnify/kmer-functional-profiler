@@ -748,6 +748,21 @@ def reference(a: argparse.Namespace) -> None:
 # frameshift, makes a line unclean (zymo_lookup.clean); lines read MAP_CHUNK at a time
 UNCLEAN = r"[/\\]|^(?:..)*\*X"
 MAP_CHUNK = 5_000_000
+# pair_units joins about this many lines at a time, dense() indexes this many lines at a time
+JOIN_LINES = 1 << 26
+DENSE_LINES = 1 << 26
+
+
+def dense(ids):
+    """np.unique(ids, return_inverse=True), the inverse as int32, a slice at a time: the uniques
+    of the slices' uniques, then each slice by np.searchsorted: 12 bytes a line over ids at the
+    peak against np.unique's 41."""
+    step = range(0, ids.size, DENSE_LINES)
+    uniq = np.unique(np.concatenate([np.unique(ids[i : i + DENSE_LINES]) for i in step] or [ids]))
+    inv = np.empty(ids.size, np.int32)
+    for i in step:
+        inv[i : i + DENSE_LINES] = np.searchsorted(uniq, ids[i : i + DENSE_LINES])
+    return uniq, inv
 
 
 def map_chunks(path: Path) -> Iterator[bytes]:
@@ -887,25 +902,37 @@ def pair_units(m, p, gap, names, nprot: int):
     g = gap1 + gap2 (to the pair's best); every other mate is a unit of its own (g = its gap).
     Per unit line: uid (int32), up (protein index), g, g1 and g2 (mate 1's and mate 2's own gap;
     a lone mate's in g1, g2 NaN); per mate (names' order), mate_unit; per unit, paired. Joined with
-    np.intersect1d over pair * nprot + protein keys: about 64 bytes a line at the peak, map_lines'
-    arrays included (30 M synthetic lines, 2026-12-10)."""
+    np.intersect1d over pair * nprot + protein keys, a block of pairs (about JOIN_LINES lines) at
+    a time: a block's keys sort ahead of the next block's, so the answer is the whole join's,
+    at a fraction of its peak (43 bytes a line in blocks of a tenth against 69 whole, map_lines'
+    arrays included; 10 M synthetic lines, 2026-12-14). Each block scans every line's pair once."""
     pcm = names.select(pair_of(pl.col("read")).rank("dense").cast(pl.Int64) - 1).to_series()
     pcm, mate = pcm.to_numpy(), names["mate"].to_numpy()
     npairs, nm = (int(pcm.max()) + 1 if pcm.size else 0), pcm.size
     n1 = int(np.searchsorted(mate[m] != 1, True))  # map_lines: mate 1's lines, then mate 2's
     assert (mate[m[n1:]] != 1).all(), "mate 1's lines must come first"
-    key = pcm[m] * nprot + p
-    _, a, b = np.intersect1d(key[:n1], key[n1:], return_indices=True)
-    del key
-    b += n1
-    pc = pcm[m[a]]
+    cm = pcm.astype(np.int32)[m]  # each line's pair
+    a, b = [], []
+    step = max(1, npairs * JOIN_LINES // max(m.size, 1))
+    for lo in range(0, npairs, step):
+        i1 = np.flatnonzero((cm[:n1] >= lo) & (cm[:n1] < lo + step))
+        i2 = np.flatnonzero((cm[n1:] >= lo) & (cm[n1:] < lo + step)) + n1
+        k1 = cm[i1].astype(np.int64) * nprot + p[i1]
+        k2 = cm[i2].astype(np.int64) * nprot + p[i2]
+        _, x, y = np.intersect1d(k1, k2, return_indices=True)
+        a.append(i1[x])
+        b.append(i2[y])
+    a = np.concatenate(a) if a else np.zeros(0, np.int64)
+    b = np.concatenate(b) if b else np.zeros(0, np.int64)
+    pc = cm[a].astype(np.int64)
     g = gap[a] + gap[b]
     top = np.full(npairs, -np.inf, np.float32)
     np.maximum.at(top, pc, g)
     g -= top[pc]
     joined = np.zeros(npairs, bool)
     joined[pc] = True
-    s = np.flatnonzero(~joined[pcm[m]])
+    s = np.flatnonzero(~joined[cm])
+    del cm
     owner = np.where(joined[pcm], pcm, npairs + np.arange(nm))  # each mate's unit, uncompressed
     used = np.zeros(npairs + nm, bool)
     used[owner] = True
@@ -934,9 +961,8 @@ def gather(a: argparse.Namespace) -> None:
     lookup's counts within 4 bits (1000 iterations gained under 0.1 point more); pairs as units
     took ERR2984773 from 81.8% to 82.5% (kfp-ablations/pileup-slice, 2026-12-10)."""
     m, protein, gap, names = map_lines(a.map)
-    uniq, p = np.unique(protein, return_inverse=True)
+    uniq, p = dense(protein)
     del protein
-    p = p.astype(np.int32)
     nm = names.height
     info = {"mates": nm, "lines": int(m.size), "proteins": int(uniq.size)}
     uid, up, g, g1, g2, mate_unit, paired = pair_units(m, p, gap, names, uniq.size)
