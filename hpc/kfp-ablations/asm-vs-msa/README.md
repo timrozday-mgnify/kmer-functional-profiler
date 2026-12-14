@@ -476,25 +476,25 @@ Counted that way:
 | flag | rule | gene simulation (`asm/`) | genome simulation | real reads |
 | --- | --- | --- | --- | --- |
 | `tips` | a dead-end unitig under 2K goes, whatever its coverage, where a sibling arm continues and its part of the graph keeps another dead end | 8×: strain2 recovered 3 → 5, false 10 → 6, strain3 false 9 → 8; 20× and 50× unchanged | unchanged | Codon: 485 → 434 extra haplotypes (≥ 50×: 284 → 282) |
-| `ends` | a path that is a better-covered path but for up to 2K bases at either end goes, before the EM (the tip rule at the path level) | 8×: strain2 false 10 → 8, strain3 9 → 7; 50×: strain2 extra 4 → 3; recovery unchanged | not run | offline on the Codon paths: 485 → 277, with `tips` 287 |
+| `ends` | a path that is a better-covered path but for up to 2K bases at either end goes, before the EM (the tip rule at the path level) | 8×: strain2 false 10 → 8, strain3 9 → 7; 50×: strain2 extra 4 → 3; recovery unchanged | not run | Codon: 485 → 298, with `tips` 307 (offline estimate 277 and 287) |
 | `uniq` | after the EM, drop the lowest-pi path no pair is compatible with alone, then rerun the EM | strain3 false 8 → 5 at 20×, but recovered 9 → 6 at 50× (the 10% strain has no pair of its own) | unchanged | Codon, with `tips`: 347; but D6331's E. coli extras (real strains among them) 66 → 49 |
 | (removed) | end a path where no pair links it to a branch's arms (phase blocks) | worse: strain2 recovered 9 → 7 at 20×, strain3 unchanged | unchanged | not run |
 
 The guard in `tips` matters. Without it, a region whose ends hang off a cycle loses both ends
 and yields no path (strain2 case 8 at 20×).
 
-**Codon run of `tips` and `tips,uniq`** (2026-12-11, all six runs; one-strain targets, `asm_hap`):
+**Codon runs of `tips`, `uniq` and `ends`** (2026-12-11 and 12-14, all six runs; one-strain targets, `asm_hap`):
 
 | arm | extra haplotypes | ≥ 50× | reassigned | fragments | D6331 E. coli extras |
 | --- | --- | --- | --- | --- | --- |
 | `mol,bq,test,emix,model,post` | 485 | 284 | 844 | 650 | 66 |
 | `…,tips` | 434 | 282 | 832 | 648 | 70 |
 | `…,tips,uniq` | 347 | 220 | 760 | 646 | 49 |
-| `…,ends` (offline) | 277 | 211 | 722 | 631 | 57 |
-| `…,tips,ends` (offline) | 287 | 217 | 736 | 628 | 61 |
+| `…,ends` | 298 | 234 | 739 | 631 | 58 |
+| `…,tips,ends` | 307 | 236 | 748 | 628 | 63 |
 
 The MSA route has 429 on the same targets. Recall is unchanged: on the four STD runs, 390 targets
-have an exact path over ≥ 90% of the CDS, 392 with `tips`, and 385 with `tips` and `ends` (offline).
+have an exact path over ≥ 90% of the CDS, 392 with `tips`, and 383 with `ends`.
 
 **Why `tips` alone did little.** Of the 409 paths that are another path plus a short foreign end, it
 removed 97:
@@ -502,15 +502,41 @@ removed 97:
 - 117 have ends of up to 31 bases, and the other path continues past the junction. They are most
   likely ends of several unitigs, where each last piece has a dead-end sibling.
 
-`ends` makes the same test on whole paths. Its offline numbers order paths by pi × length instead
-of coverage, without rerunning the EM.
+`ends` makes the same test on whole paths. On Codon it lowers extras on 152 targets (−221 in all)
+and raises them on 9 (+26), mostly multi-copy families. One example is an E. coli plasmid gene in
+SRR12324253 that goes from 4 to 10: with the near-duplicates gone, more of the family's paths clear
+MIN_PI. By run: ERR2935805 90 → 22, ERR2984773 179 → 53, SRR23926920 27 → 21; but SRR12324253
+41 → 47, SRR12829160 98 → 103, SRR32629731 50 → 52, where few extras are short-end variants.
+By depth: 3–8× 68 → 26, 8–20× 72 → 16, 20–50× 53 → 19, ≥ 50× 284 → 234.
 
-**What is left after `tips` and `ends`** (four STD runs, 220 extra haplotypes):
+**What is left after `tips` and `ends`** (offline paths, four STD runs, 220 extra haplotypes):
 - **Multi-copy targets:** 115, of which 79 are mosaics of the copies;
 - **Single-copy targets:** 93: 34 mosaics, 24 divergent, 17 with no hit, 7 error copies;
 - **Targets with no exact genomic copy:** 12.
 
 So multi-copy families are now the main source.
+
+**Flagging families: the four-gamete test** (`four_gamete()` in `../error-model-zymo/tally.py`).
+Strains of one gene descend clonally: for any two variable sites, the paths show at most three
+of the four allele combinations. Mosaics of a family's copies, and chimeras, show all four.
+
+A target with ≥ 4 paths of its own that fails the test is an unresolved family. Report its main
+path only, with the flag, not haplotypes. tally.py counts these as `asm_family` (targets) and
+`asm_family_hap` (their haplotypes, part of `asm_hap`). Re-tallied on the Codon `ends` paths, all
+six runs:
+
+| arm | one-strain extras | family targets | their extras | left | ≥ 50× left | D6331 E. coli left |
+| --- | --- | --- | --- | --- | --- | --- |
+| `mol,bq,test,emix,model,post` | 485 | 40 | 227 | 258 | 95 | 31 (of 66) |
+| `…,ends` | 298 | 29 | 189 | **109** | 62 | 19 (of 58) |
+
+- **Precision.** On the four STD runs, the flagged targets with ≥ 2 genomic copies are 13; 8 are
+  single-copy, probably homologs from other species.
+- **E. coli.** The flagged E. coli targets have 5–9 paths and up to 1,881 violating site pairs,
+  which five strains cannot make. An E. coli target with 4 paths and no violation (0 of 28 pairs)
+  is kept.
+- **What is left (109).** 57 single extras on two-path targets, 36 on three-path targets (the test
+  needs four paths), and 16 on clean targets with four or more paths.
 
 **Genome-context simulation.**
 - **Set-up:** `gsim.py` and `truth.py`. Listeria 40×, B. subtilis 15×, S. aureus 6×,
@@ -523,10 +549,12 @@ So multi-copy families are now the main source.
   model of the real failures.
 
 **Still open:**
-- **The real-read test of `ends`.** Run `ends` and `tips,ends` on Codon (`../error-model-zymo`
-  run.sh, ARMS in its header).
-- **Multi-copy components.** Flag them rather than call haplotypes: many paths at
-  near-even pi, mosaics of each other.
+- **`ends` as the default.** It is the best single rule so far: 298 extras against the MSA route's
+  429, with recall 383 of 390. `tips` adds nothing on top of it.
+- **The family flag in the route itself.** It lives in tally.py, after DIAMOND gives each path its
+  protein. A production route needs that attribution step anyway, and the flag belongs there.
+- **Two- and three-path targets** (93 of the 109 extras left): the four-gamete test cannot judge
+  them.
 - **Recall.** 50–60 components per run have no path that DIAMOND puts on the target.
 
 ## Reading

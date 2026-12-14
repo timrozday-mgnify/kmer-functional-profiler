@@ -6,7 +6,8 @@ P >= 0.5 calls are split by what makes them: a high alt frequency (the consensus
 divergent molecules (reads of another gene: a paralog, a relative), or neither (error-like).
 Writes, in ARM_DIR:
   summary.tsv  run arm bin group targets asm_components asm_extra asm_hap asm_reassigned
-               asm_fragment (attribute(), with out0.asm.p2g.tsv) msa_extra columns p50 p90 test
+               asm_fragment asm_family asm_family_hap (attribute(), with out0.asm.p2g.tsv)
+               msa_extra columns p50 p90 test
                min3 expected_false_p50 (sum of 1 - P over the P >= 0.5 calls) p50_af50 (alt in at
                least half the molecules) p50_div (alt molecules more than DIVMAX from the consensus)
                p50_rest; with EH polish or link (out0.link.tsv): mol (molecules), other_mol (those
@@ -26,6 +27,7 @@ import json
 import os
 import sys
 from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 
 DIVMAX = float(os.environ.get("DIVMAX", 0.03))
@@ -36,6 +38,8 @@ COLS = [
     "asm_hap",
     "asm_reassigned",
     "asm_fragment",
+    "asm_family",
+    "asm_family_hap",
     "msa_extra",
     "columns",
     "p50",
@@ -54,32 +58,66 @@ COLS = [
 ORDER = ("<3", "3-8", "8-20", "20-50", ">=50", "?")
 
 
+def four_gamete(seqs):
+    """Site pairs, among paths of one gene (seqs[0] the main path; the others aligned to it), that
+    show all four allele combinations, counting pairs >= 4 paths cover. Strains of one gene
+    descend clonally and show at most three; mosaics of a family's copies, or chimeras, show
+    four."""
+    from Bio import Align
+
+    al = Align.PairwiseAligner(mode="global", match_score=2, mismatch_score=-3)
+    al.open_gap_score, al.extend_gap_score, al.end_gap_score = -5, -2, 0
+    m = seqs[0]
+    obs = [dict.fromkeys(range(len(m)), True)]
+    for s in seqs[1:]:
+        a, o = al.align(m, s)[0], {}
+        for (ms, me), (ss, _) in zip(*a.aligned, strict=True):
+            o.update({ms + k: s[ss + k] == m[ms + k] for k in range(me - ms)})
+        obs.append(o)
+    var = sorted({k for o in obs for k, v in o.items() if not v})
+    n = 0
+    for x, y in combinations(var, 2):
+        cover = [(o[x], o[y]) for o in obs if x in o and y in o]
+        n += len(cover) >= 4 and len(set(cover)) == 4
+    return n
+
+
 def attribute(arm_dir, acc, key, same=95.0, overlap=30):
     """The asm paths by their best protein (out0.asm.p2g.tsv, DIAMOND blastx): one of the
     component's targets (its haplotype if it overlaps the target's main path, the highest pi, by
     >= overlap aa; else a fragment), another protein at >= same% (asm_reassigned: another gene's
     reads), or neither. asm_hap is what asm_extra would be if each path went to the protein it
-    belongs to."""
+    belongs to. A target with >= 4 such paths that fail the four-gamete test (four_gamete()) is
+    an unresolved family: asm_family counts them and asm_family_hap their haplotypes (part of
+    asm_hap; asm_hap - asm_family_hap is what a caller reporting only their main path would)."""
     best = {}
     for line in open(arm_dir / "out0.asm.p2g.tsv"):
         q, z, pid, _, _, _, ss, se, bits = line.split("\t")
         if q not in best or float(bits) > best[q][3]:
             best[q] = (z, float(pid), (int(ss), int(se)), float(bits))
-    mine = defaultdict(list)  # (component, target) -> [(pi, span)]
+    mine = defaultdict(list)  # (component, target) -> [(pi, span, sequence)]
     for i, line in enumerate(open(arm_dir / "out0.asm.tsv")):
-        c, ts, _, pi, _ = line.split("\t", 4)
+        c, ts, _, pi, seq = line.rstrip("\n").split("\t", 4)
         b = best.get(str(i))
         if b is None:
             continue
         if b[0] in ts.split(","):
-            mine[(c, b[0])].append((float(pi), b[2]))
+            mine[(c, b[0])].append((float(pi), b[2], seq))
         elif b[1] >= same:
             acc[key(ts.split(","))]["asm_reassigned"] += 1
     for (_, t), hs in mine.items():
         hs.sort(reverse=True)
         (s0, e0), a = hs[0][1], acc[key([t])]
-        for _, (s, e) in hs[1:]:
-            a["asm_hap" if min(e, e0) - max(s, s0) >= overlap else "asm_fragment"] += 1
+        haps = [hs[0][2]]
+        for _, (s, e), seq in hs[1:]:
+            if min(e, e0) - max(s, s0) >= overlap:
+                a["asm_hap"] += 1
+                haps.append(seq)
+            else:
+                a["asm_fragment"] += 1
+        if len(haps) >= 4 and four_gamete(haps):
+            a["asm_family"] += 1
+            a["asm_family_hap"] += len(haps) - 1
 
 
 def main():
