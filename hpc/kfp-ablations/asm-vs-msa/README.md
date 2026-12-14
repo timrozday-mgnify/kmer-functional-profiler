@@ -475,12 +475,42 @@ Counted that way:
 
 | flag | rule | gene simulation (`asm/`) | genome simulation | real reads |
 | --- | --- | --- | --- | --- |
-| `tips` | a dead-end unitig under 2K goes, whatever its coverage, where a sibling arm continues and its part of the graph keeps another dead end | 8×: strain2 recovered 3 → 5, false 10 → 6, strain3 false 9 → 8; 20× and 50× unchanged | unchanged | offline estimate: 284 of 1,585 extras are another path plus a short end, incl. 219 of the 526 chimeras |
-| `uniq` | after the EM, drop the lowest-pi path no pair is compatible with alone, then rerun the EM | strain3 false 8 → 5 at 20×, but recovered 9 → 6 at 50× (the 10% strain has no pair of its own) | unchanged | not run |
+| `tips` | a dead-end unitig under 2K goes, whatever its coverage, where a sibling arm continues and its part of the graph keeps another dead end | 8×: strain2 recovered 3 → 5, false 10 → 6, strain3 false 9 → 8; 20× and 50× unchanged | unchanged | Codon: 485 → 434 extra haplotypes (≥ 50×: 284 → 282) |
+| `ends` | a path that is a better-covered path but for up to 2K bases at either end goes, before the EM (the tip rule at the path level) | 8×: strain2 false 10 → 8, strain3 9 → 7; 50×: strain2 extra 4 → 3; recovery unchanged | not run | offline on the Codon paths: 485 → 277, with `tips` 287 |
+| `uniq` | after the EM, drop the lowest-pi path no pair is compatible with alone, then rerun the EM | strain3 false 8 → 5 at 20×, but recovered 9 → 6 at 50× (the 10% strain has no pair of its own) | unchanged | Codon, with `tips`: 347; but D6331's E. coli extras (real strains among them) 66 → 49 |
 | (removed) | end a path where no pair links it to a branch's arms (phase blocks) | worse: strain2 recovered 9 → 7 at 20×, strain3 unchanged | unchanged | not run |
 
 The guard in `tips` matters. Without it, a region whose ends hang off a cycle loses both ends
 and yields no path (strain2 case 8 at 20×).
+
+**Codon run of `tips` and `tips,uniq`** (2026-12-11, all six runs; one-strain targets, `asm_hap`):
+
+| arm | extra haplotypes | ≥ 50× | reassigned | fragments | D6331 E. coli extras |
+| --- | --- | --- | --- | --- | --- |
+| `mol,bq,test,emix,model,post` | 485 | 284 | 844 | 650 | 66 |
+| `…,tips` | 434 | 282 | 832 | 648 | 70 |
+| `…,tips,uniq` | 347 | 220 | 760 | 646 | 49 |
+| `…,ends` (offline) | 277 | 211 | 722 | 631 | 57 |
+| `…,tips,ends` (offline) | 287 | 217 | 736 | 628 | 61 |
+
+The MSA route has 429 on the same targets. Recall is unchanged: on the four STD runs, 390 targets
+have an exact path over ≥ 90% of the CDS, 392 with `tips`, and 385 with `tips` and `ends` (offline).
+
+**Why `tips` alone did little.** Of the 409 paths that are another path plus a short foreign end, it
+removed 97:
+- 155 have ends over 31 bases, so their tip unitig is 2K or longer;
+- 117 have ends of up to 31 bases, and the other path continues past the junction. They are most
+  likely ends of several unitigs, where each last piece has a dead-end sibling.
+
+`ends` makes the same test on whole paths. Its offline numbers order paths by pi × length instead
+of coverage, without rerunning the EM.
+
+**What is left after `tips` and `ends`** (four STD runs, 220 extra haplotypes):
+- **Multi-copy targets:** 115, of which 79 are mosaics of the copies;
+- **Single-copy targets:** 93: 34 mosaics, 24 divergent, 17 with no hit, 7 error copies;
+- **Targets with no exact genomic copy:** 12.
+
+So multi-copy families are now the main source.
 
 **Genome-context simulation.**
 - **Set-up:** `gsim.py` and `truth.py`. Listeria 40×, B. subtilis 15×, S. aureus 6×,
@@ -493,8 +523,8 @@ and yields no path (strain2 case 8 at 20×).
   model of the real failures.
 
 **Still open:**
-- **The real-read test.** Run `tips` and `tips,uniq` on Codon (`../error-model-zymo` run.sh,
-  ARMS in its header).
+- **The real-read test of `ends`.** Run `ends` and `tips,ends` on Codon (`../error-model-zymo`
+  run.sh, ARMS in its header).
 - **Multi-copy components.** Flag them rather than call haplotypes: many paths at
   near-even pi, mosaics of each other.
 - **Recall.** 50–60 components per run have no path that DIAMOND puts on the target.

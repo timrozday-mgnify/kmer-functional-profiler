@@ -58,6 +58,8 @@ misestimated error model); the reads keep theirs.
         further (by default only under 0.2 of its neighbour's coverage): a junction a deep library
         repeats, such as a fold-back at a hairpin, is not a haplotype; both arms of a real SNV near
         a region's end are dead ends, and stay
+  ends  asm: a path that is a better-covered path (coverage times length) but for up to 2K bases at
+        either end goes, before the EM (the tip rules at the path level)
   uniq  asm: after the EM, a path with no pair compatible with it alone among the kept paths
         goes (lowest pi first, then the EM again), until each kept path has one (parsimony:
         joins of two loci, or of two strains' arms, that no pair shows)
@@ -523,6 +525,19 @@ def assemble(pairs):
         beam = nxt[:BEAM]
     if not done:
         return []
+    if "ends" in EH:
+        # a path that is a better-covered path but for up to 2K bases at either end goes: a foreign
+        # end (a junction a deep library repeats, a fold-back) that the tip rules miss when it is
+        # several unitigs or 2K and longer
+        seqs = [tigs[p[0]] + "".join(tigs[u][K - 1 :] for u in p[1:]) for p in done]
+        keep = []
+        for j in sorted(
+            range(len(done)), key=lambda j: -sum(cov[u] * len(tigs[u]) for u in done[j])
+        ):
+            core = seqs[j][2 * K : len(seqs[j]) - 2 * K]
+            if not (len(core) >= K and any(core in seqs[o] for o in keep)):
+                keep.append(j)
+        done = [done[j] for j in sorted(keep)]
     # EM over complete paths: a pair counts for the paths that hold all of its unitigs and no
     # alternative arm (fully compatible)
     psets = [set(p) for p in done]

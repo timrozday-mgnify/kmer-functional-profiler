@@ -23,6 +23,7 @@
 #   ARMS='none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,post,div mol,bq,test,emix,model,post,polish mol,bq,test,emix,model,post,polish,link'
 #   the asm route's tip and parsimony rules (../asm-vs-msa README, "Real reads"), into the same results/:
 #   ARMS='mol,bq,test,emix,model,post mol,bq,test,emix,model,post,tips mol,bq,test,emix,model,post,tips,uniq'
+#   ARMS='mol,bq,test,emix,model,post,ends mol,bq,test,emix,model,post,tips,ends'
 #   An arm whose results/<RUN>/<arm>/out0.msa.tsv exists is only re-tallied; remove that directory to rerun it.
 #   BUNDLE=std|d6331   only for a run not among the six
 # Needs ../lookup-map/results/<RUN>/reads_{1,2}.fastq.gz (lookup-map run.sh) and ../lookup-truth/results/genes/<b>.faa
@@ -106,7 +107,11 @@ for eh in ${ARMS:-none mol mol,bq,test,emix,model,post mol,bq,test,emix,model,po
             --threads "$t" --sensitive -k 5 --outfmt 6 qseqid sseqid pident length qstart qend sstart send bitscore \
             --out "$a.p2g.tsv.tmp" && mv "$a.p2g.tsv.tmp" "$a.p2g.tsv"
     fi
-    $PY "$here/tally.py" "$work/targets.tsv" "$out/$arm" "$RUN" "$arm" "$b"
+done
+# every arm of this run, ARMS or not, so the tables below share one set of columns
+for d in "$out"/*/; do
+    arm=$(basename "$d")
+    [[ $arm == work || $arm == bin || ! -s $d/out0.msa.tsv ]] || $PY "$here/tally.py" "$work/targets.tsv" "$d" "$RUN" "$arm" "$b"
 done
 # every run's tables so far, rebuilt (a rerun replaces rows instead of adding them)
 for t in summary model; do
