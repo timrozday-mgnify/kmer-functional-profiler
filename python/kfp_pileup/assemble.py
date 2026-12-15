@@ -74,6 +74,22 @@ def fastq(path: Path) -> Iterator[tuple[str, str]]:
             yield h[1:].split()[0], s.upper()
 
 
+def fasta(path: Path) -> Iterator[tuple[str, str]]:
+    """(name, sequence) per record, a record's lines joined."""
+    name: str | None = None
+    seq: list[str] = []
+    with open(path, errors="replace") as f:
+        for line in f:
+            if line.startswith(">"):
+                if name is not None:
+                    yield name, "".join(seq)
+                name, seq = line[1:].split()[0] if line[1:].split() else "", []
+            else:
+                seq.append(line.strip())
+    if name is not None:
+        yield name, "".join(seq)
+
+
 def blastx(db: Path, query: Path, out: Path, threads: int, top: bool) -> Path:
     """DIAMOND blastx, kap map's settings for reads (top: --top 10) or the 5 best for paths."""
     keep = ["--top", "10", "-F", "15"] if top else ["-k", "5"]
@@ -379,16 +395,20 @@ def run(
     haplotypes, and the out-of-reference paths), and the counts."""
     out.mkdir(parents=True, exist_ok=True)
     targets = {ln[1:].split()[0] for ln in consensus.read_text().splitlines() if ln.startswith(">")}
-    # reads search the targets alone (recruit keeps only their lines); paths, few, all the proteins
-    tfa, keep = out / "targets.faa", False
-    with open(faa) as f, open(tfa, "w") as g:
-        for line in f:
-            if line.startswith(">"):
-                keep = line[1:].split()[0] in targets
-            if keep:
-                g.write(line)
+    # reads search the targets alone (recruit keeps only their lines); paths, few, all the proteins.
+    # The map reference holds some proteins that are NUL bytes or empty, which makedb refuses:
+    # PFAM_MAP drops them too (a NUL or no residue letter)
+    rfa, tfa, dropped = out / "ref.faa", out / "targets.faa", 0
+    with open(rfa, "w") as g, open(tfa, "w") as t:
+        for name, seq in fasta(faa):
+            if "\x00" in seq or not any(c.isalpha() for c in seq):
+                dropped += 1
+                continue
+            g.write(f">{name}\n{seq}\n")
+            if name in targets:
+                t.write(f">{name}\n{seq}\n")
     db, tdb = out / "proteins", out / "targets"
-    for src, d in ((faa, db), (tfa, tdb)):
+    for src, d in ((rfa, db), (tfa, tdb)):
         subprocess.run(["diamond", "makedb", "--in", str(src), "-d", str(d), "--quiet",
                         "--threads", str(threads)], check=True)  # fmt: skip
     lines = [blastx(tdb, r, out / f"reads.r{m}.tsv", threads, True) for m, r in enumerate(reads, 1)]
@@ -412,6 +432,7 @@ def run(
     for p in (
         db.with_suffix(".dmnd"),
         tdb.with_suffix(".dmnd"),
+        rfa,
         tfa,
         paths,
         *lines,
@@ -420,8 +441,8 @@ def run(
         p.unlink(missing_ok=True)
     counts = Counter(r[4] for r in rows)
     fam = {(r[0], r[5]) for r in rows if r[8]}
-    return {"targets": len(targets), "components": len(comps), "paths": len(rows),
-            "families": len(fam), **dict(sorted(counts.items()))}  # fmt: skip
+    return {"targets": len(targets), "proteins_dropped": dropped, "components": len(comps),
+            "paths": len(rows), "families": len(fam), **dict(sorted(counts.items()))}  # fmt: skip
 
 
 if __name__ == "__main__":  # a check: a two-strain gene gives two haplotypes; a mosaic set fails
