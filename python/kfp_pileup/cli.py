@@ -94,12 +94,19 @@ def asm_command(
     out_dir: Path,
     reads: Annotated[list[Path], typer.Option(help="call's recruited_1/2.fq.gz; repeatable")],
     threads: int = 1,
+    assignments: Annotated[
+        Path | None,
+        typer.Option(
+            help="call's recruited.tsv.gz: its targets and strands for the reads, "
+            "rather than aligning them again with DIAMOND"
+        ),
+    ] = None,
 ) -> None:
     """Haplotypes of call's targets by local assembly of the pairs it recruited (DIAMOND on
     PATH): haplotypes.tsv (every path, by class), haplotypes.fna; print counts."""
     from kfp_pileup.assemble import run
 
-    typer.echo(json.dumps(run(faa, consensus, reads, out_dir, threads)))
+    typer.echo(json.dumps(run(faa, consensus, reads, out_dir, threads, assignments)))
 
 
 @app.command(name="call")

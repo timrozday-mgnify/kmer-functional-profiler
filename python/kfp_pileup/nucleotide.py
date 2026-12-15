@@ -19,7 +19,9 @@ Outputs:
   CDS, for ``bcftools csq``), ``consensus.genes.fna`` (the same as prodigal genes, for
   inStrain) and ``consensus.tsv`` (sequence, unit, covered columns, depth).
 - ``recruited_1.fq.gz``, ``recruited_2.fq.gz``: both mates of every pair with a target
-  alignment, for re-mapping to the consensus (``kfp-pileup handoff``).
+  alignment, for re-mapping to the consensus (``kfp-pileup handoff``); ``recruited.tsv.gz``
+  (read_name, mate 0/1, seq_id, reverse, weight): those target alignments, for
+  ``kfp-pileup asm``.
 
 ponytail: the consensus takes substitutions only, so its columns stay 3c..3c+2 and its frame
 the protein's: indels, frameshifts included, are left to step 6c's callers, which see them
@@ -31,7 +33,7 @@ fail to map across them.
 import gzip
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Final
+from typing import IO, Final, cast
 
 import numpy as np
 import polars as pl
@@ -111,9 +113,15 @@ def nucleotide_pileup(
     ``codon_mismatch`` the read codons whose translation is not the residue the alignment
     shows (0 unless coordinates are wrong; codons with N excepted)."""
     w = hits.filter(pl.col("role") == "target", pl.col("em_posterior") > MIN_WEIGHT).select(
-        "hit", "read_name", "mate", "seq", weight="em_posterior"
+        "hit", "read_name", "mate", "seq", "reverse", weight="em_posterior"
     )
+    # which target each recruited read went to, and on which strand: kfp-pileup asm's input
+    with gzip.open(out / "recruited.tsv.gz", "wb", compresslevel=1) as f:
+        w.join(refs.select("seq", "seq_id"), on="seq").select(
+            "read_name", "mate", "seq_id", "reverse", "weight"
+        ).write_csv(cast(IO[bytes], f), separator="\t")
     table, buf = _recruit(reads, set(w["read_name"]), out)
+    w = w.drop("reverse")
     w = w.join(table, on=["mate", "read_name"]).select("hit", "seq", "weight", "off")
     piles, codon_mismatch, frameshifts = [], 0, 0
     for _, cols, events in spill.parts():  # all of a sequence's rows are in one partition

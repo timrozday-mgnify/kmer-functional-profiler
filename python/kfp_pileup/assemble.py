@@ -35,6 +35,8 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
+import polars as pl
+
 K, REL, MIN_PI, SHARE, BEAM = 31, 0.08, 0.03, 0.2, 64
 SAME, OOR, OVERLAP = 95.0, 90.0, 30
 FIELDS = [
@@ -101,34 +103,59 @@ def blastx(db: Path, query: Path, out: Path, threads: int, top: bool) -> Path:
     return out
 
 
+def lines_table(lines: list[Path]) -> pl.DataFrame:
+    """kfp-pileup asm's alignment table (pair, mate 0/1, seq_id, reverse, weight) from DIAMOND
+    blastx lines, one file per mate."""
+    return pl.concat(
+        pl.read_csv(
+            path,
+            separator="\t",
+            has_header=False,
+            new_columns=FIELDS,
+            schema_overrides={"qseqid": pl.String, "sseqid": pl.String},
+        ).select(
+            q=pl.col("qseqid").str.replace(r"/[12]$", ""),
+            mate=pl.lit(m, pl.UInt8),
+            seq_id="sseqid",
+            reverse=pl.col("qframe") < 0,
+            weight=pl.col("bitscore").cast(pl.Float64),
+        )
+        for m, path in enumerate(lines)
+        if path.stat().st_size
+    )
+
+
+def recruited_table(path: Path) -> pl.DataFrame:
+    """The same table from call's recruited.tsv.gz: its target alignments, weighted by their
+    EM posterior."""
+    return pl.read_csv(
+        path, separator="\t", schema_overrides={"read_name": pl.String, "seq_id": pl.String}
+    ).select(
+        q=pl.col("read_name").str.replace(r"/[12]$", ""),
+        mate=pl.col("mate").cast(pl.UInt8),
+        seq_id="seq_id",
+        reverse=pl.col("reverse").cast(pl.Boolean),
+        weight=pl.col("weight").cast(pl.Float64),
+    )
+
+
 def recruit(
-    lines: list[Path], reads: list[Path], targets: set[str]
+    table: pl.DataFrame, reads: list[Path], targets: set[str]
 ) -> list[tuple[list[str], Pairs]]:
     """[(targets, {pair: (mate 1 or 2 on the coding strand, the other mate, reverse-complemented
-    to the same strand)})] from the reads' lines to targets."""
-    hits: defaultdict[str, set[str]] = defaultdict(set)
-    frame: dict[tuple[str, int], dict[str, tuple[float, int]]] = {}
-    for m, path in enumerate(lines, 1):
-        with open(path) as fh:
-            for line in fh:
-                f = line.split("\t")
-                if f[1] not in targets:
-                    continue
-                q, bits, fr = pair_name(f[0]), float(f[8]), int(f[9])
-                hits[q].add(f[1])
-                cur = frame.setdefault((q, m), {})
-                if f[1] not in cur or bits > cur[f[1]][0]:
-                    cur[f[1]] = (bits, fr)
-    seqs: dict[tuple[str, int], str] = {}
-    for m, path in enumerate(reads, 1):
-        for name, s in fastq(path):
-            if (q := pair_name(name)) in hits:
-                seqs[(q, m)] = s
-    pairs_of: defaultdict[str, set[str]] = defaultdict(set)
-    for q, ts in hits.items():
-        for t in ts:
-            pairs_of[t].add(q)
-    parent = {t: t for t in pairs_of}
+    to the same strand)})] from the pairs' alignments to targets (lines_table or
+    recruited_table): targets sharing >= SHARE of the smaller one's pairs are one component, a
+    pair goes to every component it has an alignment in, on the strand of its best one there."""
+    t = table.filter(pl.col("seq_id").is_in(list(targets)))
+    qt = t.select("q", "seq_id").unique()
+    size = dict(qt.group_by("seq_id").len().iter_rows())
+    shared = (
+        qt.join(qt, on="q")
+        .filter(pl.col("seq_id") < pl.col("seq_id_right"))
+        .group_by("seq_id", "seq_id_right")
+        .len()
+    )
+    parent = {x: x for x in size}
 
     def find(x: str) -> str:
         while parent[x] != x:
@@ -136,31 +163,37 @@ def recruit(
             x = parent[x]
         return x
 
-    # targets sharing pairs: only those a pair names together can (pairs_of is small per pair)
-    together = Counter(tuple(sorted(ts)) for ts in hits.values() if len(ts) > 1)
-    seen: set[tuple[str, str]] = set()
-    for tup in together:
-        for a, b in combinations(tup, 2):
-            if (a, b) in seen:
-                continue
-            seen.add((a, b))
-            if len(pairs_of[a] & pairs_of[b]) >= SHARE * min(len(pairs_of[a]), len(pairs_of[b])):
-                parent[find(a)] = find(b)
-    comps: defaultdict[str, set[str]] = defaultdict(set)
-    for t in pairs_of:
-        comps[find(t)].add(t)
+    for a, b, n in shared.iter_rows():
+        if n >= SHARE * min(size[a], size[b]):
+            parent[find(a)] = find(b)
+    comp = pl.DataFrame(
+        {"seq_id": list(parent), "comp": [find(x) for x in parent]},
+        schema={"seq_id": pl.String, "comp": pl.String},
+    )
+    best = (
+        t.join(comp, on="seq_id")
+        .sort("weight", "seq_id", descending=[True, False])
+        .unique(["q", "comp"], keep="first", maintain_order=True)
+        .select("comp", "q", fwd=pl.col("reverse") != (pl.col("mate") == 0))
+    )
+    names = set(best["q"])
+    seqs: dict[tuple[str, int], str] = {}
+    for m, path in enumerate(reads, 1):
+        for name, s in fastq(path):
+            if (q := pair_name(name)) in names:
+                seqs[(q, m)] = s
+    members: defaultdict[str, list[str]] = defaultdict(list)
+    for x, c in comp.iter_rows():
+        members[c].append(x)
     out = []
-    for ts in sorted(comps.values(), key=min):
+    for c, g in sorted(
+        best.partition_by("comp", as_dict=True).items(), key=lambda kv: min(members[kv[0][0]])
+    ):
         pairs: Pairs = {}
-        for q in sorted(set[str]().union(*(pairs_of[t] for t in ts))):
-            best = max(
-                ((bits, m, fr) for m in (1, 2) for t, (bits, fr) in frame.get((q, m), {}).items()
-                 if t in ts),
-            )  # fmt: skip
-            _, m, fr = best
+        for _, q, fwd in g.sort("q").iter_rows():
             r1, r2 = seqs.get((q, 1), ""), seqs.get((q, 2), "")
-            pairs[q] = (r1, rc(r2)) if (fr > 0) == (m == 1) else (r2, rc(r1))
-        out.append((sorted(ts), pairs))
+            pairs[q] = (r1, rc(r2)) if fwd else (r2, rc(r1))
+        out.append((sorted(members[c[0]]), pairs))
     return out
 
 
@@ -389,7 +422,12 @@ def classify(
 
 
 def run(
-    faa: Path, consensus: Path, reads: list[Path], out: Path, threads: int = 1
+    faa: Path,
+    consensus: Path,
+    reads: list[Path],
+    out: Path,
+    threads: int = 1,
+    assignments: Path | None = None,
 ) -> dict[str, int]:
     """haplotypes.tsv (every path, by class), haplotypes.fna (the targets' main paths and
     haplotypes, and the out-of-reference paths), and the counts."""
@@ -411,8 +449,14 @@ def run(
     for src, d in ((rfa, db), (tfa, tdb)):
         subprocess.run(["diamond", "makedb", "--in", str(src), "-d", str(d), "--quiet",
                         "--threads", str(threads)], check=True)  # fmt: skip
-    lines = [blastx(tdb, r, out / f"reads.r{m}.tsv", threads, True) for m, r in enumerate(reads, 1)]
-    comps = recruit(lines, reads, targets)
+    if assignments is None:  # align the reads here: the targets' lines only
+        lines = [
+            blastx(tdb, r, out / f"reads.r{m}.tsv", threads, True) for m, r in enumerate(reads, 1)
+        ]
+        table = lines_table(lines)
+    else:  # call's own alignments of them
+        lines, table = [], recruited_table(assignments)
+    comps = recruit(table, reads, targets)
     haps = [(ts, assemble(pairs)) for ts, pairs in comps]
     paths = out / "paths.fa"
     paths.write_text(
