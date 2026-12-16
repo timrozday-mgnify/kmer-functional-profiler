@@ -28,16 +28,20 @@ the pileup route's mixture makes 429; about half the targets come back whole.
 import gzip
 import json
 import subprocess
+import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from difflib import SequenceMatcher
-from itertools import combinations
+from itertools import combinations, islice
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
 K, REL, MIN_PI, SHARE, BEAM = 31, 0.08, 0.03, 0.2, 64
+# A sample's pairs, read in chunks, are spilled to Parquet in BUCKETS by component, one bucket in
+# memory at a time: a log mock's full depth (ERR2935805, 89% Listeria) is tens of millions of pairs
+CHUNK_PAIRS, BUCKETS = 1_000_000, 64
 SAME, OOR, OVERLAP = 95.0, 90.0, 30
 FIELDS = [
     "qseqid",
@@ -140,12 +144,13 @@ def recruited_table(path: Path) -> pl.DataFrame:
 
 
 def recruit(
-    table: pl.DataFrame, reads: list[Path], targets: set[str]
-) -> list[tuple[list[str], Pairs]]:
+    table: pl.DataFrame, reads: list[Path], targets: set[str] | dict[str, int], tmp: Path
+) -> Iterator[tuple[list[str], Pairs]]:
     """[(targets, {pair: (mate 1 or 2 on the coding strand, the other mate, reverse-complemented
     to the same strand)})] from the pairs' alignments to targets (lines_table or
     recruited_table): targets sharing >= SHARE of the smaller one's pairs are one component, a
-    pair goes to every component it has an alignment in, on the strand of its best one there."""
+    pair goes to every component it has an alignment in, on the strand of its best one there.
+    The reads go to Parquet under tmp by component bucket; one bucket is read back at a time."""
     t = table.filter(pl.col("seq_id").is_in(list(targets)))
     qt = t.select("q", "seq_id").unique()
     size = dict(qt.group_by("seq_id").len().iter_rows())
@@ -166,35 +171,60 @@ def recruit(
     for a, b, n in shared.iter_rows():
         if n >= SHARE * min(size[a], size[b]):
             parent[find(a)] = find(b)
-    comp = pl.DataFrame(
-        {"seq_id": list(parent), "comp": [find(x) for x in parent]},
-        schema={"seq_id": pl.String, "comp": pl.String},
-    )
+    members: defaultdict[str, list[str]] = defaultdict(list)
+    for x in parent:
+        members[find(x)].append(x)
+    order = sorted(members, key=lambda c: min(members[c]))  # components numbered by least target
+    bucket = {c: i * BUCKETS // max(len(order), 1) for i, c in enumerate(order)}
     best = (
-        t.join(comp, on="seq_id")
+        t.with_columns(comp=pl.col("seq_id").replace_strict({x: find(x) for x in parent}))
         .sort("weight", "seq_id", descending=[True, False])
         .unique(["q", "comp"], keep="first", maintain_order=True)
-        .select("comp", "q", fwd=pl.col("reverse") != (pl.col("mate") == 0))
+        .select(
+            "comp",
+            "q",
+            fwd=pl.col("reverse") != (pl.col("mate") == 0),
+            bucket=pl.col("comp").replace_strict(bucket, return_dtype=pl.Int32),
+        )
     )
-    names = set(best["q"])
-    seqs: dict[tuple[str, int], str] = {}
-    for m, path in enumerate(reads, 1):
-        for name, s in fastq(path):
-            if (q := pair_name(name)) in names:
-                seqs[(q, m)] = s
-    members: defaultdict[str, list[str]] = defaultdict(list)
-    for x, c in comp.iter_rows():
-        members[c].append(x)
-    out = []
-    for c, g in sorted(
-        best.partition_by("comp", as_dict=True).items(), key=lambda kv: min(members[kv[0][0]])
-    ):
-        pairs: Pairs = {}
-        for _, q, fwd in g.sort("q").iter_rows():
-            r1, r2 = seqs.get((q, 1), ""), seqs.get((q, 2), "")
-            pairs[q] = (r1, rc(r2)) if fwd else (r2, rc(r1))
-        out.append((sorted(members[c[0]]), pairs))
-    return out
+    del t, qt, shared
+    rcx = pl.col("x").str.reverse().str.replace_many(["A", "C", "G", "T"], ["T", "G", "C", "A"])
+    for k, chunk in enumerate(_pair_chunks(reads)):
+        got = chunk.join(best, on="q").select(
+            "bucket", "comp", "q",
+            a=pl.when("fwd").then("r1").otherwise("r2"),
+            x=pl.when("fwd").then("r2").otherwise("r1"),
+        ).with_columns(b=rcx).drop("x")  # fmt: skip
+        for (b,), g in got.partition_by("bucket", as_dict=True).items():
+            (tmp / f"b{b}").mkdir(parents=True, exist_ok=True)
+            g.drop("bucket").write_parquet(tmp / f"b{b}" / f"{k}.parquet")
+    for b in range(BUCKETS):
+        d = tmp / f"b{b}"
+        if not d.exists():
+            continue
+        by_comp = pl.read_parquet(d / "*.parquet").partition_by("comp", as_dict=True)
+        for c in (c for c in order if bucket[c] == b):
+            cg = by_comp.pop((c,)) if (c,) in by_comp else None
+            pairs: Pairs = (
+                {} if cg is None else {q: (a, b_) for _, q, a, b_ in cg.sort("q").iter_rows()}
+            )
+            yield sorted(members[c]), pairs
+        for f in d.iterdir():
+            f.unlink()
+        d.rmdir()
+
+
+def _pair_chunks(reads: list[Path]) -> Iterator[pl.DataFrame]:
+    """(q, r1, r2) a CHUNK_PAIRS at a time, from mate files in step (call writes them so)."""
+    it = zip(*(fastq(r) for r in reads), strict=True)
+    while True:
+        rows = [
+            (pair_name(m[0][0]), m[0][1], m[1][1] if len(m) > 1 else "")
+            for m in islice(it, CHUNK_PAIRS)
+        ]
+        if not rows:
+            return
+        yield pl.DataFrame(rows, schema=["q", "r1", "r2"], orient="row")
 
 
 def unitigs(kmers: dict[str, int]) -> Graph:
@@ -277,15 +307,18 @@ def thread(seq: str, where: dict[str, tuple[int, int]]) -> list[int]:
 
 
 def assemble(pairs: dict[str, tuple[str, str]]) -> list[tuple[float, str]]:
-    """[(pi, sequence)] of a component's haplotypes, the most abundant first."""
-    mols: defaultdict[tuple[str, str], list[str]] = defaultdict(
-        list
-    )  # duplicates share both oriented 20-base ends
-    for q, (r1, r2) in pairs.items():
-        mols[(r1[:20], r2[-20:])].append(q)
+    """[(pi, sequence)] of a component's haplotypes, the most abundant first. Identical pairs are
+    one, weighted by their number: a deep sample repeats many."""
+    uniq = Counter(pairs.values())
+    seqs_w = list(uniq.items())
+    weight = [n for _, n in seqs_w]
+    # duplicates share both oriented 20-base ends; a molecule counts a k-mer once
+    mols: defaultdict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+    for (r1, r2), _ in seqs_w:
+        mols[(r1[:20], r2[-20:])].append((r1, r2))
     counts: Counter[str] = Counter()
-    for qs in mols.values():
-        counts.update({s[i : i + K] for q in qs for s in pairs[q] for i in range(len(s) - K + 1)})
+    for ps in mols.values():
+        counts.update({s[i : i + K] for p in ps for s in p for i in range(len(s) - K + 1)})
     kmers = {x: c for x, c in counts.items() if c >= 2 and "N" not in x}
     if not kmers:
         return []
@@ -296,7 +329,7 @@ def assemble(pairs: dict[str, tuple[str, str]]) -> list[tuple[float, str]]:
             if len(arms) > 1:
                 for v in arms:
                     alt[v] |= arms - {v}
-    sets = [set(thread(r1, where)) | set(thread(r2, where)) for r1, r2 in pairs.values()]
+    sets = [set(thread(r1, where)) | set(thread(r2, where)) for (r1, r2), _ in seqs_w]
     by_tig: defaultdict[int, list[int]] = defaultdict(list)
     for i, s in enumerate(sets):
         for u in s:
@@ -318,7 +351,11 @@ def assemble(pairs: dict[str, tuple[str, str]]) -> list[tuple[float, str]]:
             # read threading: the arms pairs link to the latest branch arm on the path they reach
             for arm in [u for u in p if alt[u]][::-1]:
                 sup = {
-                    v: sum(1 for i in by_tig[v] if arm in sets[i] and compatible(i, onpath | {v}))
+                    v: sum(
+                        weight[i]
+                        for i in by_tig[v]
+                        if arm in sets[i] and compatible(i, onpath | {v})
+                    )
                     for v in nb
                 }
                 if any(sup.values()):
@@ -337,15 +374,19 @@ def assemble(pairs: dict[str, tuple[str, str]]) -> list[tuple[float, str]]:
             keep.append(j)
     done, seqs = [done[j] for j in sorted(keep)], [seqs[j] for j in sorted(keep)]
     psets = [set(p) for p in done]
-    comp = [c for s in sets if s and (c := [j for j, ps in enumerate(psets) if s <= ps])]
+    comp = [
+        (c, weight[i])
+        for i, s in enumerate(sets)
+        if s and (c := [j for j, ps in enumerate(psets) if s <= ps])
+    ]
     pi = [1 / len(done)] * len(done)
     for _ in range(3):
         for _ in range(200):
             new = [0.0] * len(done)
-            for c in comp:
+            for c, n in comp:
                 z = sum(pi[j] for j in c)
                 for j in c:
-                    new[j] += pi[j] / z if z else 0.0
+                    new[j] += n * pi[j] / z if z else 0.0
             tot = sum(new) or 1
             pi = [x / tot for x in new]
         pi = [x if x >= MIN_PI else 0.0 for x in pi]
@@ -432,7 +473,7 @@ def run(
     """haplotypes.tsv (every path, by class), haplotypes.fna (the targets' main paths and
     haplotypes, and the out-of-reference paths), and the counts."""
     out.mkdir(parents=True, exist_ok=True)
-    targets = {ln[1:].split()[0] for ln in consensus.read_text().splitlines() if ln.startswith(">")}
+    targets = {name: len(seq) for name, seq in fasta(consensus)}
     # reads search the targets alone (recruit keeps only their lines); paths, few, all the proteins.
     # The map reference holds some proteins that are NUL bytes or empty, which makedb refuses:
     # PFAM_MAP drops them too (a NUL or no residue letter)
@@ -456,8 +497,8 @@ def run(
         table = lines_table(lines)
     else:  # call's own alignments of them
         lines, table = [], recruited_table(assignments)
-    comps = recruit(table, reads, targets)
-    haps = [(ts, assemble(pairs)) for ts, pairs in comps]
+    with tempfile.TemporaryDirectory(prefix=".reads-", dir=out) as tmp:
+        haps = [(ts, assemble(pairs)) for ts, pairs in recruit(table, reads, targets, Path(tmp))]
     paths = out / "paths.fa"
     paths.write_text(
         "".join(
@@ -485,7 +526,7 @@ def run(
         p.unlink(missing_ok=True)
     counts = Counter(r[4] for r in rows)
     fam = {(r[0], r[5]) for r in rows if r[8]}
-    return {"targets": len(targets), "proteins_dropped": dropped, "components": len(comps),
+    return {"targets": len(targets), "proteins_dropped": dropped, "components": len(haps),
             "paths": len(rows), "families": len(fam), **dict(sorted(counts.items()))}  # fmt: skip
 
 
