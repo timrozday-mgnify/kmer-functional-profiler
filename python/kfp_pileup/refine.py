@@ -54,6 +54,11 @@ K_MAX: Final = 3
 MIN_COVERED: Final = 10  # novel relatives: least covered columns
 MIN_ALT_READS: Final = 2.0  # haplotypes: least weight of a variable column's second residue
 EM_ITER, EM_TOL = 2000, 1e-8
+# A cycle (three steps) gaining less than this in log-likelihood (nats) ends the fit. Near-identical
+# units (MGnify members) leave a flat ridge the shares crawl along: on 200 K synthetic pairs, 12
+# members a component, stopping at 0.1 took 354 steps against 840, the pairs within 7 of the strict
+# fit, while two strict fits from different starts differ by 24
+EM_LL_TOL: Final = 0.1
 GAP: Final = ord("-")
 T = TypeVar("T")
 R = TypeVar("R")
@@ -85,34 +90,43 @@ def _em(
     from there. Extrapolated shares are kept above 1e-3 x the second step's (EM is
     multiplicative; a share at 0, such as a novel class started at 0, stays there) and
     divergences inside [``lo``, ``hi``]; a cycle whose residual grows falls back to its two
-    plain steps. Stops when the shares change by less than ``EM_TOL`` in one EM step.
+    plain steps. Stops when the shares change by less than ``EM_TOL`` in one EM step, or a
+    cycle gains less than ``EM_LL_TOL`` in log-likelihood.
+    The logs are taken per source and gathered per row, the pair index built once.
     ponytail: one step length for all sources; per component (as kfp's) if cycles stay many.
     """
     starts = np.flatnonzero(np.r_[True, pair[1:] != pair[:-1]])
     sizes = np.diff(np.r_[starts, len(pair)])
     n_src = len(init)
+    row_pair = np.repeat(np.arange(len(starts)), sizes)
 
-    def step(pi: np.ndarray, d: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        ll = (
-            np.log(np.maximum(pi[src], 1e-300))
-            + diffs * np.log(d[src] / (alpha - 1))
-            + match * np.log1p(-d[src])
-            + ins
-        )
-        e = np.exp(ll - np.repeat(np.maximum.reduceat(ll, starts), sizes))
-        r = e / np.repeat(np.add.reduceat(e, starts), sizes)
+    def step(pi: np.ndarray, d: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        ll = np.log(np.maximum(pi, 1e-300))[src]
+        ll += diffs * np.log(d / (alpha - 1))[src]
+        ll += match * np.log1p(-d)[src]
+        ll += ins
+        top = np.maximum.reduceat(ll, starts)
+        ll -= top[row_pair]
+        e = np.exp(ll, out=ll)
+        z = np.add.reduceat(e, starts)
+        r = e / z[row_pair]
         n = np.bincount(src, r, n_src)
         new = (n + prior) / (n + prior).sum()
         dm, dn = np.bincount(src, r * diffs, n_src), np.bincount(src, r * (diffs + match), n_src)
-        return new, np.clip(np.divide(dm, dn, out=d.copy(), where=dn > 0), lo, hi), r
+        d_new = np.clip(np.divide(dm, dn, out=d.copy(), where=dn > 0), lo, hi)
+        # the objective EM climbs: log-likelihood, and the prior's pseudo-pairs on the shares
+        obj = float((top + np.log(z)).sum() + (prior * np.log(np.maximum(pi, 1e-300))).sum())
+        return new, d_new, r, obj
 
     pi, d = init / init.sum(), np.clip(np.sqrt(lo * hi), lo, hi)
-    step_max, steps = 1.0, 0
+    step_max, steps, last = 1.0, 0, -np.inf
     while steps < EM_ITER:
-        p1, d1, r = step(pi, d)
-        if np.abs(p1 - pi).max() < EM_TOL:  # as plain EM: r at pi, d one step on
+        p1, d1, r, ll = step(pi, d)
+        # an extrapolation can lose ground (a fall is not a stop); r at pi, d one step on
+        if np.abs(p1 - pi).max() < EM_TOL or 0.0 <= ll - last < EM_LL_TOL:
             return r, np.bincount(src, r, n_src), d1, steps + 1
-        p2, d2, r2 = step(p1, d1)
+        last = ll
+        p2, d2, _, _ = step(p1, d1)
         rp, rd = p1 - pi, d1 - d
         vp, vd = p2 - p1 - rp, d2 - d1 - rd
         rr, vv = float((rp**2).sum() + (rd**2).sum()), float((vp**2).sum() + (vd**2).sum())
@@ -123,14 +137,14 @@ def _em(
         px = np.maximum(pi - 2 * a * rp + a * a * vp, 1e-3 * p2)
         px /= px.sum()
         dx = np.clip(d - 2 * a * rd + a * a * vd, lo, hi)
-        p3, d3, r3 = step(px, dx)
+        p3, d3, _, _ = step(px, dx)
         steps += 3
         if float(((p3 - px) ** 2).sum() + ((d3 - dx) ** 2).sum()) > rr:
             step_max = 1.0
             pi, d = p2, d2  # the two plain steps
         else:
             pi, d = p3, d3
-    _, d, r = step(pi, d)  # at the step cap
+    _, d, r, _ = step(pi, d)  # at the step cap
     return r, np.bincount(src, r, n_src), d, steps + 1
 
 
