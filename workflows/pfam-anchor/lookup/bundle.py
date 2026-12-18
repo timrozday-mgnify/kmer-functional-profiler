@@ -698,8 +698,9 @@ def reference_ids(reads: Path, floor: float) -> pl.Series:
 def reference(a: argparse.Namespace) -> None:
     """Each sample's mapping reference, OUT/<sample>.faa, from one scan of the release's
     mgy_protein_sequences.parquet (its ids are spread over every row group, so one scan serves every
-    sample); OUT/<sample>.json: proteins wanted, written, residues, and dropped: left out for a
-    sequence with a NUL or without a residue letter."""
+    sample); OUT/<sample>.json: proteins wanted, written, residues, dropped: left out for a
+    sequence with a NUL or without a residue letter, and missing: not in the release, which fails
+    the step."""
     ids = {
         p.name.removesuffix(".reads.parquet").removesuffix("_pfam_lookup"): reference_ids(
             p, a.floor
@@ -714,13 +715,9 @@ def reference(a: argparse.Namespace) -> None:
         if a.release.endswith(".parquet")
         else f"{a.release}/mgy_protein_sequences.parquet"
     )
-    (
-        pl.scan_parquet(src)
-        .select("protein_id", "sequence")
-        .join(wanted.lazy(), on="protein_id", how="semi")
-        .sink_parquet(cache)
-    )
+    scan_release(src, wanted["protein_id"], cache)
     seqs = pl.read_parquet(cache)
+    missing = 0
     for name, s in ids.items():
         x = seqs.join(pl.DataFrame({"protein_id": s}), on="protein_id").sort("protein_id")
         # the release holds some proteins whose sequence is NUL bytes (92 of 2026_07's in one
@@ -738,10 +735,44 @@ def reference(a: argparse.Namespace) -> None:
             "written": x.height,
             "residues": int(x["sequence"].str.len_bytes().sum()),
             "dropped": dropped.height,
+            "missing": s.n_unique() - x.height - dropped.height,
         }
         (a.out_dir / f"{name}.json").write_text(json.dumps(info) + "\n")
         print(name, json.dumps(info), flush=True)
+        missing += info["missing"]
     cache.unlink()
+    if missing > 0:
+        sys.exit(f"reference: {missing} wanted proteins not found in {src}")
+
+
+def scan_release(src: str, wanted: pl.Series, out: Path) -> None:
+    """OUT: the rows of SRC (a Parquet file, or a directory of them) whose protein_id is in WANTED,
+    read a row group at a time with pyarrow: ids first, then sequences only for a group with a
+    match. ponytail: one row group at a time; a thread pool over groups if this is slow.
+    polars' streaming semi-join over the release's 5.7 G rows (scan_parquet ... sink_parquet) lost
+    most of some samples' proteins, differently from run to run (pfam-arms 2026-12-07 and -11:
+    freshwater 1.04 M then 1 of 12.3 M, marine 3.83 M then 0.69 M), silently."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    files = sorted(Path(src).rglob("*.parquet")) if Path(src).is_dir() else [Path(src)]
+    keys = pa.array(wanted.unique().to_numpy())
+    w = None
+    for path in files:
+        f = pq.ParquetFile(path)
+        for g in range(f.num_row_groups):
+            ids = f.read_row_group(g, columns=["protein_id"]).column(0)
+            mask = pc.is_in(ids, value_set=keys.cast(ids.type))
+            if not pc.any(mask).as_py():
+                continue
+            t = f.read_row_group(g, columns=["protein_id", "sequence"]).filter(mask)
+            if w is None:
+                w = pq.ParquetWriter(out, t.schema)
+            w.write_table(t)
+    if w is None:
+        pl.DataFrame(schema={"protein_id": pl.Int64, "sequence": pl.String}).write_parquet(out)
+    else:
+        w.close()
 
 
 # kap map's gather (gather): a btop pair (read, protein) with a stop of the read facing X, or a
