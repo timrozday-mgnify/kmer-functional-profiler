@@ -29,8 +29,9 @@ import gzip
 import json
 import subprocess
 import tempfile
-from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable, Iterator
+from concurrent.futures import Future, ProcessPoolExecutor
 from difflib import SequenceMatcher
 from itertools import combinations, islice
 from pathlib import Path
@@ -395,6 +396,27 @@ def assemble(pairs: dict[str, tuple[str, str]]) -> list[tuple[float, str]]:
     return sorted(((pi[j], seqs[j]) for j in range(len(done)) if pi[j] > 0), reverse=True)
 
 
+def _assemble_all(
+    comps: Iterable[tuple[list[str], Pairs]], threads: int
+) -> Iterator[tuple[list[str], list[tuple[float, str]]]]:
+    """assemble() over the components, in order, THREADS at a time in processes, with at most
+    4 x THREADS components in flight so the recruit's buckets still stream (one was 6.3 h on one
+    core: ERR6785304, pfam-arms 2026-12-17)."""
+    if threads <= 1:
+        yield from ((ts, assemble(pairs)) for ts, pairs in comps)
+        return
+    with ProcessPoolExecutor(threads) as ex:
+        todo: deque[tuple[list[str], Future[list[tuple[float, str]]]]] = deque()
+        for ts, pairs in comps:
+            todo.append((ts, ex.submit(assemble, pairs)))
+            if len(todo) >= 4 * threads:
+                t, f = todo.popleft()
+                yield t, f.result()
+        while todo:
+            t, f = todo.popleft()
+            yield t, f.result()
+
+
 def four_gamete(seqs: list[str]) -> int:
     """Site pairs, among paths of one gene (seqs[0] the main one, the others aligned to it),
     covered by >= 4 paths and showing all four allele combinations."""
@@ -498,7 +520,7 @@ def run(
     else:  # call's own alignments of them
         lines, table = [], recruited_table(assignments)
     with tempfile.TemporaryDirectory(prefix=".reads-", dir=out) as tmp:
-        haps = [(ts, assemble(pairs)) for ts, pairs in recruit(table, reads, targets, Path(tmp))]
+        haps = list(_assemble_all(recruit(table, reads, targets, Path(tmp)), threads))
     paths = out / "paths.fa"
     paths.write_text(
         "".join(
@@ -552,4 +574,6 @@ if __name__ == "__main__":  # a check: a two-strain gene gives two haplotypes; a
     w = x[:150] + "G" + x[151:]
     assert four_gamete([x, z, w, y]) == 1  # all four of (50, 150): mosaic
     assert four_gamete([x, z, y, y]) == 0  # nested: clonal
+    comps = [([f"t{i}"], pairs) for i in range(3)]
+    assert list(_assemble_all(comps, 2)) == list(_assemble_all(comps, 1))
     print(json.dumps({"haplotypes": [round(p, 2) for p, _ in got]}))

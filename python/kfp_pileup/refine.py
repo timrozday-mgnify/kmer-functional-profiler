@@ -57,8 +57,12 @@ EM_ITER, EM_TOL = 2000, 1e-8
 # A cycle (three steps) gaining less than this in log-likelihood (nats) ends the fit. Near-identical
 # units (MGnify members) leave a flat ridge the shares crawl along: on 200 K synthetic pairs, 12
 # members a component, stopping at 0.1 took 354 steps against 840, the pairs within 7 of the strict
-# fit, while two strict fits from different starts differ by 24
+# fit, while two strict fits from different starts differ by 24. The bar grows with the pairs
+# (EM_LL_TOL_PAIR a pair): a block's log-likelihood is a sum over its pairs, so a fixed 0.1 is far
+# stricter on millions (pfam-arms 2026-12-17: 1,200-1,650 steps a fit, the EM 78% of a block's
+# time). On 400 K synthetic pairs 0.4 stopped at 267 steps against 399 at 0.1, within 25 pairs
 EM_LL_TOL: Final = 0.1
+EM_LL_TOL_PAIR: Final = 1e-6
 GAP: Final = ord("-")
 T = TypeVar("T")
 R = TypeVar("R")
@@ -91,7 +95,7 @@ def _em(
     multiplicative; a share at 0, such as a novel class started at 0, stays there) and
     divergences inside [``lo``, ``hi``]; a cycle whose residual grows falls back to its two
     plain steps. Stops when the shares change by less than ``EM_TOL`` in one EM step, or a
-    cycle gains less than ``EM_LL_TOL`` in log-likelihood.
+    cycle gains less than ``EM_LL_TOL`` (or ``EM_LL_TOL_PAIR`` a pair) in log-likelihood.
     The logs are taken per source and gathered per row, the pair index built once.
     ponytail: one step length for all sources; per component (as kfp's) if cycles stay many.
     """
@@ -99,6 +103,7 @@ def _em(
     sizes = np.diff(np.r_[starts, len(pair)])
     n_src = len(init)
     row_pair = np.repeat(np.arange(len(starts)), sizes)
+    ll_tol = max(EM_LL_TOL, EM_LL_TOL_PAIR * len(starts))
 
     def step(pi: np.ndarray, d: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         ll = np.log(np.maximum(pi, 1e-300))[src]
@@ -123,7 +128,7 @@ def _em(
     while steps < EM_ITER:
         p1, d1, r, ll = step(pi, d)
         # an extrapolation can lose ground (a fall is not a stop); r at pi, d one step on
-        if np.abs(p1 - pi).max() < EM_TOL or 0.0 <= ll - last < EM_LL_TOL:
+        if np.abs(p1 - pi).max() < EM_TOL or 0.0 <= ll - last < ll_tol:
             return r, np.bincount(src, r, n_src), d1, steps + 1
         last = ll
         p2, d2, _, _ = step(p1, d1)
